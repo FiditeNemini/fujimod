@@ -4560,6 +4560,7 @@ class MechanismVariant1(TypedDict, total=False):
     drive_map: Required[int]
     end_of_directory_status: Required[int]
     error: Required[int]
+    heap: NotRequired[StockHeap | None]
     kind: Required[Literal["stock_sdk"]]
     list_first_code: Required[int]
     list_next_code: Required[int]
@@ -8044,6 +8045,15 @@ class StatusRegister(TypedDict, total=False):
 
 
 type StillEngineKind = Literal["iifp", "recc", "resz", "reszl", "retch", "mix"]
+
+
+class StockHeap(TypedDict, total=False):
+    begin: Required[int]
+    code_checks: Required[list[CodeCheck]]
+    end: Required[int]
+    free: Required[int]
+    malloc: Required[int]
+    top_cell: Required[int]
 
 
 class StorageSlot(TypedDict, total=False):
