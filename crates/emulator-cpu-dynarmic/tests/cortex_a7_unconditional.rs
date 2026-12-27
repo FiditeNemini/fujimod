@@ -288,6 +288,47 @@ fn arm_classes() {
 }
 
 #[test]
+fn unallocated_vfp_words_run_as_on_unicorn() {
+    in_child("vfp_unallocated");
+}
+
+/// Words in the encoding space of VFP that it does not allocate, with VFP on.
+/// The first three are the same instruction in ARM and Thumb state.
+#[test]
+#[ignore = "run in a child process by unallocated_vfp_words_run_as_on_unicorn"]
+fn vfp_unallocated() {
+    let mut engines = [Engine::unicorn(), Engine::dynarmic()];
+    let enable = arm_code(&[
+        0xe3a0_060f, // mov r0, #0xf00000
+        0xee01_0f50, // mcr p15, 0, r0, c1, c0, 2 (CPACR)
+        0xf57f_f06f, // isb
+        0xe3a0_1101, // mov r1, #0x40000000
+        0xeee8_1a10, // vmsr fpexc, r1
+    ]);
+    for engine in &mut engines {
+        assert_eq!(engine.run(&enable, ARM, 5, false).result, "Stopped");
+    }
+    for word in [0xee41_db13, 0xee67_5a10, 0xeef1_3bd6, 0xfe41_db13] {
+        for (cpsr, code) in [(ARM, arm_code(&[word, NOP])), (THUMB, thumb_code(word))] {
+            for batch in [false, true] {
+                let what = format!("{word:#010x}, cpsr {cpsr:#x}, batch {batch}");
+                announce(&what);
+                let [unicorn, dynarmic] = engines
+                    .each_mut()
+                    .map(|engine| engine.run(&code, cpsr, 2, batch));
+                assert_same(&what, &unicorn, &dynarmic);
+                assert_eq!(dynarmic.result, "invalid-instruction", "{what}");
+                assert_eq!(
+                    (dynarmic.entries, dynarmic.registers[15]),
+                    (1, CODE),
+                    "{what}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn sampled_unconditional_arm_words_run_as_on_unicorn() {
     in_child("arm_sample");
 }
