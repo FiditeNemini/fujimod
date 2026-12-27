@@ -126,14 +126,21 @@ fn ram_window_end(model: Model, address: u64, physical: u64, bytes: usize) -> Re
 /// coprocessor but CP15, and the 64-bit CP15 transfers Unicorn's Cortex-A7
 /// core lacks. Unicorn's core refuses these as invalid instructions, which a
 /// translation cannot report, so the host step refuses them before the JIT
-/// sees them. CP10/CP11 (VFP, Advanced SIMD) are the JIT's own.
+/// sees them. Conditional CP10/CP11 words (VFP) are the JIT's own; the
+/// unconditional ones arrived with ARMv8.
 fn coprocessor_unanswered(word: u32, rprofile: bool) -> bool {
     let space = word & 0x0e00_0000 == 0x0c00_0000 || word & 0x0f00_0000 == 0x0e00_0000;
     let coprocessor = (word >> 8) & 15;
-    if !space || coprocessor == 10 || coprocessor == 11 {
+    if !space {
         return false;
     }
-    if word >> 28 == 15 || coprocessor != 15 {
+    if word >> 28 == 15 {
+        return true;
+    }
+    if coprocessor == 10 || coprocessor == 11 {
+        return false;
+    }
+    if coprocessor != 15 {
         return true;
     }
     if word & 0x0f00_0010 == 0x0e00_0010 {
@@ -5705,6 +5712,14 @@ impl Cpu for Core {
                 return Err(error);
             }
             self.last_progress.set(self.last_progress.get() + executed);
+            if status == ffi::DynarmicExitReason::Undefined {
+                // The JIT raises it with the next PC and ITSTATE. It was
+                // entered, and is refused before both, as Unicorn reports it.
+                unsafe {
+                    ffi::dynarmic_set_reg(self.inst, 15, pc);
+                    ffi::dynarmic_set_cpsr(self.inst, cpsr);
+                }
+            }
             if status != ffi::DynarmicExitReason::Timeout {
                 break status;
             }

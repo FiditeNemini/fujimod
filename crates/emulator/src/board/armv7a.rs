@@ -633,6 +633,79 @@ mod tests {
     fn a_dynarmic_cortex_a7_resets_to_the_same_cpsr() {
         assert_eq!(reset_cpsr("dynarmic"), reset_cpsr("unicorn"));
     }
+    #[test]
+    fn an_unallocated_unconditional_word_stops_the_board_on_it() {
+        check_unconditional("unicorn");
+    }
+    #[cfg(all(
+        feature = "dynarmic",
+        target_arch = "aarch64",
+        any(target_os = "linux", target_os = "macos")
+    ))]
+    #[test]
+    fn an_unallocated_unconditional_word_stops_a_dynarmic_board_on_it() {
+        check_unconditional("dynarmic");
+    }
+    fn check_unconditional(backend: &str) {
+        // PLD [r2]; CPSID i; MOVS r0,#1; MOVEQ r1,#0 (failed); then a word
+        // the unconditional instruction space does not allocate.
+        let words: [u32; 6] = [
+            0xf5d2f000, 0xf10c0080, 0xe3b00001, 0x03a01000, 0xf0000000, 0xeafffffe,
+        ];
+        // In one run, and one instruction at a time.
+        for runs in [vec![5], vec![1; 5]] {
+            let graph: factory::Graph = serde_json::from_value(json!({
+                "processors":[{
+                    "model":"cortex-a7", "cpu_backend":backend, "released":true,
+                    "mprofile":null, "rprofile":null,
+                    "registers":[["Pc",0x1000],["Pstate",0x53],[{"Arm32":{"R":1}},0x5a],[{"Arm32":{"R":2}},0x3000]]
+                }],
+                "ram":[{"base":0,"size":0x4000}],
+                "mappings":[{"core":0,"address":0,"physical":0,"size":0x4000,"permissions":7}],
+                "dma_mappings":[{"address":0,"physical":0,"size":0x4000,"permissions":3}],
+                "peripherals":[],"decoders":[],"instructions_per_tick":[1,1]
+            }))
+            .unwrap();
+            let mut board = graph
+                .build(
+                    factory::Options::new(RunEngine::Unicorn)
+                        .with_translation_cache_size_bytes(1 << 20),
+                    Bus::new(Mode::Strict),
+                    None,
+                )
+                .unwrap();
+            board.set_execution_policy(ExecutionPolicy::Exact).unwrap();
+            board
+                .configure_armv7a(
+                    0,
+                    Config {
+                        mpidr: 0x80000000,
+                        configuration_base: 0x3e008000,
+                        cycles_per_tick: 1,
+                        cache_sizes: None,
+                    },
+                )
+                .unwrap();
+            let code: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+            board.write_physical(0x1000, &code).unwrap();
+            let (last, before) = runs.split_last().unwrap();
+            for count in before {
+                board.run_core(0, *count, 10).unwrap();
+            }
+            let error = board.run_core(0, *last, 10).unwrap_err();
+            let cpu = board.cpu(0).unwrap();
+            let get = |register| {
+                let mut bytes = [0; 4];
+                cpu.read_register(register, &mut bytes).unwrap();
+                u32::from_le_bytes(bytes)
+            };
+            assert_eq!(get(Register::Pc), 0x1010, "{backend}: {error}");
+            assert_eq!(get(arm::CORE[0]), 1, "{backend}");
+            assert_eq!(get(arm::CORE[1]), 0x5a, "{backend}");
+            assert_eq!(get(arm::CPSR), 0xd3, "{backend}");
+            assert_eq!(board.instruction_counts(), [5], "{backend}");
+        }
+    }
     /// Two exact Cortex-A7s with r2 = 0x3000 and a program each, at 0x1000 and
     /// 0x2000.
     fn two_cores(backend: &str, programs: [&[u32]; 2]) -> Board {

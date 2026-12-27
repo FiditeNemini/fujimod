@@ -1,0 +1,382 @@
+//! Condition field 0b1111 on Cortex-A7: ARM words of the unconditional
+//! instruction space and Thumb instructions under an ITSTATE that holds the
+//! condition, on Dynarmic against Unicorn. The JIT asserts, which ends the
+//! process, where a translation goes wrong, so every comparison runs in a
+//! child process and a failure names the word it stopped on.
+#![cfg(all(
+    feature = "jit",
+    any(target_arch = "aarch64", target_arch = "x86_64"),
+    any(target_os = "linux", target_os = "macos")
+))]
+
+use fujimod_emulator_cpu::{Cpu, ExecutionPolicy, Hook, HookRange, Model, Register, Run, arm};
+use fujimod_emulator_cpu_dynarmic::Core;
+use fujimod_emulator_cpu_unicorn::Library;
+use std::{ffi::c_void, io::Write, process::Command};
+
+const CODE: u32 = 0x1000;
+const SIZE: usize = 0x10000;
+const ARM: u32 = 0x1d3;
+const THUMB: u32 = 0x1f3;
+/// ITSTATE for one instruction left in its block, under conditions 0b1111,
+/// 0b1110 (always) and 0b0000 (EQ, which fails as Z is clear).
+const IT_1111: u32 = 0xf800;
+const IT_ALWAYS: u32 = 0xe800;
+const IT_EQ: u32 = 0x0800;
+
+#[derive(Debug, PartialEq)]
+struct Outcome {
+    result: String,
+    entries: u64,
+    registers: [u32; 16],
+    cpsr: u32,
+    memory: Vec<u8>,
+}
+
+impl Outcome {
+    /// Everything but the memory, for a failure message.
+    fn summary(&self) -> String {
+        format!(
+            "{} after {} entries, cpsr {:#x}, registers {:x?}",
+            self.result, self.entries, self.cpsr, self.registers
+        )
+    }
+}
+
+fn get(cpu: &dyn Cpu, register: Register) -> u32 {
+    let mut bytes = [0; 4];
+    assert_eq!(cpu.read_register(register, &mut bytes).unwrap(), 4);
+    u32::from_le_bytes(bytes)
+}
+
+fn put(cpu: &dyn Cpu, register: Register, value: u32) {
+    cpu.write_register(register, &value.to_le_bytes()).unwrap();
+}
+
+unsafe fn entered(_: u64, _: u32, data: *mut c_void) {
+    unsafe { *data.cast::<u64>() += 1 }
+}
+
+/// One engine, used for many programs.
+struct Engine {
+    cpu: Box<dyn Cpu>,
+    /// Instructions entered, for the engine that does not report them.
+    entries: Option<Box<u64>>,
+    /// What each run finds in memory: varied, and small enough that words
+    /// loaded from it stay apart from the addresses in the registers.
+    memory: Vec<u8>,
+}
+
+impl Engine {
+    fn unicorn() -> Self {
+        let cpu = Library::linked()
+            .unwrap()
+            .open(Model::CortexA7, 1 << 20)
+            .unwrap();
+        let mut entries = Box::new(0u64);
+        unsafe {
+            cpu.install_hook(Hook::Instruction {
+                callback: entered,
+                data: (&raw mut *entries).cast(),
+                range: HookRange::All,
+            })
+        }
+        .unwrap();
+        Self::new(Box::new(cpu), Some(entries))
+    }
+
+    fn dynarmic() -> Self {
+        Self::new(Box::new(Core::new(Model::CortexA7).unwrap()), None)
+    }
+
+    fn new(cpu: Box<dyn Cpu>, entries: Option<Box<u64>>) -> Self {
+        cpu.map_zeroed(0, SIZE, 7).unwrap();
+        Self {
+            cpu,
+            entries,
+            memory: (0..SIZE).map(|at| ((at * 37) >> 3) as u8 & 0x7f).collect(),
+        }
+    }
+
+    /// Run `count` instructions of `code` from `cpsr`, stepping each alone or
+    /// batching where the engine can.
+    fn run(&mut self, code: &[u8], cpsr: u32, count: usize, batch: bool) -> Outcome {
+        let cpu = &*self.cpu;
+        cpu.set_execution_policy(if batch {
+            ExecutionPolicy::Interactive
+        } else {
+            ExecutionPolicy::Exact
+        })
+        .unwrap();
+        let mut memory = self.memory.clone();
+        memory[CODE as usize..][..code.len()].copy_from_slice(code);
+        cpu.write_memory(0, &memory).unwrap();
+        cpu.invalidate_code(None).unwrap();
+        put(cpu, arm::CPSR, cpsr);
+        for r in 0..13 {
+            put(cpu, arm::CORE[r], 0x8000 + 0x104 * r as u32);
+        }
+        put(cpu, arm::CORE[13], 0xa000);
+        put(cpu, arm::CORE[14], 0x1800);
+        put(cpu, arm::SPSR, ARM);
+        if let Some(entries) = &mut self.entries {
+            **entries = 0;
+        }
+        let result = cpu.run(Run {
+            begin: (CODE | cpsr >> 5 & 1).into(),
+            until: None,
+            watchdog_us: 0,
+            instructions: Some(count),
+        });
+        let result = match result {
+            Ok(exit) => format!("{exit:?}"),
+            Err(error) => error.kind().to_string(),
+        };
+        cpu.read_memory(0, &mut memory).unwrap();
+        Outcome {
+            result,
+            entries: match &self.entries {
+                Some(entries) => **entries,
+                None => cpu.instruction_progress().unwrap(),
+            },
+            registers: std::array::from_fn(|r| {
+                get(cpu, if r == 15 { Register::Pc } else { arm::CORE[r] })
+            }),
+            cpsr: get(cpu, arm::CPSR),
+            memory,
+        }
+    }
+}
+
+/// Name what runs next: the last line a stopped child printed is the cause.
+fn announce(what: &str) {
+    println!("{what}");
+    std::io::stdout().flush().unwrap();
+}
+
+fn assert_same(what: &str, left: &Outcome, right: &Outcome) {
+    assert!(
+        left == right,
+        "{what}:\n {}\n {}\n memory {}",
+        left.summary(),
+        right.summary(),
+        if left.memory == right.memory {
+            "alike"
+        } else {
+            "differs"
+        }
+    );
+}
+
+/// Run an ignored test of this file in a child process.
+fn in_child(test: &str) {
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--ignored", "--nocapture"])
+        .output()
+        .unwrap();
+    let printed = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && printed.contains("1 passed"),
+        "{test}: {}\nlast case: {}\n{}",
+        output.status,
+        printed.lines().last().unwrap_or_default(),
+        String::from_utf8_lossy(&output.stderr)
+            .lines()
+            .filter(|line| !line.starts_with("Dynarmic UndefinedInstruction"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+}
+
+const NOP: u32 = 0xe320_f000;
+const THUMB_NOP: u16 = 0xbf00;
+
+fn arm_code(words: &[u32]) -> Vec<u8> {
+    words.iter().flat_map(|word| word.to_le_bytes()).collect()
+}
+
+/// `word` holds one halfword, or two with the first in its high bits.
+fn thumb_code(word: u32) -> Vec<u8> {
+    let first = (word >> 16) as u16;
+    let mut halfwords = vec![word as u16];
+    if first != 0 {
+        halfwords.insert(0, first);
+    }
+    halfwords.extend([THUMB_NOP; 8]);
+    halfwords.into_iter().flat_map(u16::to_le_bytes).collect()
+}
+
+/// SplitMix64 from seed 0.
+fn sample() -> impl Iterator<Item = u32> {
+    let mut state = 0u64;
+    std::iter::repeat_with(move || {
+        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = state;
+        z = (z ^ z >> 30).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ z >> 27).wrapping_mul(0x94d0_49bb_1331_11eb);
+        (z ^ z >> 31) as u32
+    })
+}
+
+/// `word` alone, first in a run, and between other instructions.
+fn compare_arm(engines: &mut [Engine; 2], what: &str, word: u32) -> Outcome {
+    announce(&format!("{what} ({word:#010x})"));
+    let alone = arm_code(&[word, NOP, NOP, NOP, NOP, NOP]);
+    let inside = arm_code(&[NOP, NOP, word, NOP, NOP, NOP, NOP, NOP]);
+    let mut step = None;
+    for (code, count, batch) in [
+        (&alone, 1, false),
+        (&alone, 4, true),
+        (&inside, 5, false),
+        (&inside, 5, true),
+    ] {
+        let [unicorn, dynarmic] = engines
+            .each_mut()
+            .map(|engine| engine.run(code, ARM, count, batch));
+        assert_same(
+            &format!("{what} ({word:#010x}), {count} instructions, batch {batch}"),
+            &unicorn,
+            &dynarmic,
+        );
+        step.get_or_insert(dynarmic);
+    }
+    step.unwrap()
+}
+
+#[test]
+fn each_class_of_arm_word_runs_as_on_unicorn() {
+    in_child("arm_classes");
+}
+
+#[test]
+#[ignore = "run in a child process by each_class_of_arm_word_runs_as_on_unicorn"]
+fn arm_classes() {
+    let mut engines = [Engine::unicorn(), Engine::dynarmic()];
+    for (what, word) in [
+        ("undefined, over AND", 0xf000_0000),
+        ("undefined, over MUL", 0xf000_0090),
+        ("undefined, over LDM", 0xf890_0001),
+        ("undefined, over UDF", 0xf7f0_00f0),
+        ("undefined, over SVC", 0xff00_0000),
+        ("VSEL of ARMv8", 0xfe00_0a00),
+    ] {
+        let step = compare_arm(&mut engines, what, word);
+        assert_eq!(step.result, "invalid-instruction", "{what}");
+        assert_eq!((step.entries, step.registers[15]), (1, CODE), "{what}");
+    }
+    for (what, word) in [
+        ("PLD (immediate)", 0xf5d0_f000),
+        ("PLDW (immediate)", 0xf590_f000),
+        ("PLD (register)", 0xf7d0_f001),
+        ("PLI (immediate)", 0xf4d0_f000),
+        ("PLI (register)", 0xf6d0_f001),
+        ("unallocated memory hint", 0xf490_0000),
+        ("unallocated memory hint, register", 0xf690_0001),
+        ("CPSID i", 0xf10c_0080),
+        ("CPSIE i", 0xf108_0080),
+        ("CLREX", 0xf57f_f01f),
+        ("DMB", 0xf57f_f05f),
+        ("SETEND BE", 0xf101_0200),
+        ("ADDEQ, failed", 0x0280_0001),
+        ("LDREQ, failed", 0x0590_0000),
+        ("ADDNE, passed", 0x1280_0001),
+    ] {
+        let step = compare_arm(&mut engines, what, word);
+        assert_eq!(step.result, "Stopped", "{what}");
+        assert_eq!((step.entries, step.registers[15]), (1, CODE + 4), "{what}");
+    }
+}
+
+#[test]
+fn sampled_unconditional_arm_words_run_as_on_unicorn() {
+    in_child("arm_sample");
+}
+
+/// The first 2,048 of the sample with their condition set to 0b1111. A BLX
+/// keeps to targets inside the memory: a fetch beyond it is reported by one
+/// engine as the branch ends and by the other as its target is entered.
+#[test]
+#[ignore = "run in a child process by sampled_unconditional_arm_words_run_as_on_unicorn"]
+fn arm_sample() {
+    let mut engines = [Engine::unicorn(), Engine::dynarmic()];
+    for word in sample().take(2048) {
+        let mut word = word | 0xf000_0000;
+        if word >> 25 == 0x7d {
+            word &= 0xff00_03ff;
+        }
+        compare_arm(&mut engines, "sampled word", word);
+    }
+}
+
+#[test]
+fn each_class_of_thumb_instruction_runs_as_on_unicorn() {
+    in_child("thumb_classes");
+}
+
+#[test]
+#[ignore = "run in a child process by each_class_of_thumb_instruction_runs_as_on_unicorn"]
+fn thumb_classes() {
+    let mut engines = [Engine::unicorn(), Engine::dynarmic()];
+    for (what, word, refused) in [
+        ("ADDS r0, #1", 0x3001, false),
+        ("LDR r1, [r0]", 0x6801, false),
+        ("NOP", 0xbf00, false),
+        ("UDF", 0xde00, true),
+        ("MOV.W r2, #7", 0xf04f_0207, false),
+        ("PLD [r0]", 0xf890_f000, false),
+        ("UDF.W", 0xf7f0_a000, true),
+    ] {
+        for (itstate, executes) in [(IT_1111, true), (IT_ALWAYS, true), (IT_EQ, false)] {
+            for (count, batch) in [(1, false), (4, false), (4, true)] {
+                let what = format!("{what}, ITSTATE {itstate:#x}, {count}, batch {batch}");
+                announce(&what);
+                let [unicorn, dynarmic] = engines
+                    .each_mut()
+                    .map(|engine| engine.run(&thumb_code(word), THUMB | itstate, count, batch));
+                assert_same(&what, &unicorn, &dynarmic);
+                let refused = refused && executes;
+                assert_eq!(dynarmic.result == "invalid-instruction", refused, "{what}");
+                assert_eq!(dynarmic.registers[15] == CODE, refused, "{what}");
+            }
+        }
+    }
+}
+
+#[test]
+fn an_itstate_of_1111_always_executes() {
+    in_child("thumb_sample");
+}
+
+/// 1,024 sampled instructions of each width act under ITSTATE condition
+/// 0b1111 as they do under 0b1110, on both engines. IT is left out: it is
+/// unpredictable inside a block, and leaves an ITSTATE of its own.
+#[test]
+#[ignore = "run in a child process by an_itstate_of_1111_always_executes"]
+fn thumb_sample() {
+    let mut engines = [Engine::unicorn(), Engine::dynarmic()];
+    let wide = |word: u32| word >> 27 >= 0x1d;
+    let words = sample().filter(|word| wide(*word)).take(1024).chain(
+        sample()
+            .map(|word| word >> 16)
+            .filter(|half| half >> 11 < 0x1d && (half >> 8 != 0xbf || half & 15 == 0))
+            .take(1024),
+    );
+    for word in words {
+        for batch in [false, true] {
+            for (engine, name) in engines.iter_mut().zip(["Unicorn", "Dynarmic"]) {
+                let what = format!("{word:#x} on {name}, batch {batch}");
+                announce(&what);
+                let count = if batch { 4 } else { 1 };
+                let [unconditional, always] = [IT_1111, IT_ALWAYS].map(|itstate| {
+                    let mut outcome = engine.run(&thumb_code(word), THUMB | itstate, count, batch);
+                    // A refused instruction leaves its own ITSTATE behind.
+                    if outcome.cpsr & 0xfc00 == itstate {
+                        outcome.cpsr &= !0xfc00;
+                    }
+                    outcome
+                });
+                assert_same(&what, &unconditional, &always);
+            }
+        }
+    }
+}
