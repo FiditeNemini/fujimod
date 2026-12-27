@@ -259,6 +259,7 @@ fn arm_classes() {
         ("undefined, over UDF", 0xf7f0_00f0),
         ("undefined, over SVC", 0xff00_0000),
         ("VSEL of ARMv8", 0xfe00_0a00),
+        ("undefined under AL", 0xe7f0_00f0),
     ] {
         let step = compare_arm(&mut engines, what, word);
         assert_eq!(step.result, "invalid-instruction", "{what}");
@@ -279,6 +280,9 @@ fn arm_classes() {
         ("SETEND BE", 0xf101_0200),
         ("ADDEQ, failed", 0x0280_0001),
         ("LDREQ, failed", 0x0590_0000),
+        ("LDMEQ of user registers, failed", 0x08d0_0002),
+        ("undefined under EQ, failed", 0x07f0_00f0),
+        ("VMOVEQ unallocated, failed", 0x0ea0_0b10),
         ("ADDNE, passed", 0x1280_0001),
     ] {
         let step = compare_arm(&mut engines, what, word);

@@ -5304,6 +5304,13 @@ impl Cpu for Core {
                     continue;
                 } else if native_exit == ffi::DynarmicExitReason::Replay {
                     replay = true;
+                } else if native_exit == ffi::DynarmicExitReason::Undefined {
+                    // The JIT counted the ARM word it refused and moved past
+                    // it, whatever its condition. The step path decides.
+                    let next = unsafe { ffi::dynarmic_get_reg(self.inst, 15) };
+                    unsafe { ffi::dynarmic_set_reg(self.inst, 15, next.wrapping_sub(4)) };
+                    self.last_progress.set(self.last_progress.get() - 1);
+                    replay = true;
                 } else if native_exit == ffi::DynarmicExitReason::Sev
                     && self
                         .window_events
@@ -5681,7 +5688,15 @@ impl Cpu for Core {
             // Board callbacks during the step count this instruction as
             // entered, as the Thumb step and batch positions do.
             self.shared.thumb_stepping.set(true);
-            let status = unsafe { ffi::dynarmic_step(self.inst, &mut executed) };
+            let status = if !thumb && word >> 28 != 15 && !arm::condition_passes(word >> 28, cpsr) {
+                // A failed condition retires the word whatever it encodes. The
+                // JIT refuses some words before it looks at their condition.
+                unsafe { ffi::dynarmic_set_reg(self.inst, 15, pc.wrapping_add(4)) };
+                executed = 1;
+                ffi::DynarmicExitReason::Timeout
+            } else {
+                unsafe { ffi::dynarmic_step(self.inst, &mut executed) }
+            };
             self.shared.thumb_stepping.set(false);
 
             if self.shared.device_accessed.replace(false)
