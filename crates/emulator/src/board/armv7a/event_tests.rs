@@ -42,6 +42,8 @@ const SGI_TO_SELF: u32 = 0x0200_0001;
 pub(super) enum Drive {
     Pulse,
     Level(bool),
+    /// Write a word to RAM instead, as a DMA transfer does.
+    Store(u64, u32),
 }
 /// Drives its interrupt line at guest ticks, in order.
 struct Line(Vec<(u64, Drive)>);
@@ -61,6 +63,7 @@ impl Device for Line {
             match self.0.remove(0).1 {
                 Drive::Pulse => cx.pulse_irq(DEVICE_LINE),
                 Drive::Level(high) => cx.set_irq(DEVICE_LINE, high),
+                Drive::Store(address, word) => cx.ram_write(address, &word.to_le_bytes()).unwrap(),
             }
         }
     }

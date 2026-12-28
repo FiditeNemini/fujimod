@@ -164,6 +164,10 @@ pub(super) struct DmaWatch {
 }
 
 impl memory::Memory {
+    /// Whether a noted write is yet to be served.
+    pub(super) fn spin_watch_written(&self) -> bool {
+        self.spin_watch.written.get()
+    }
     /// Note a DMA or host write at bus address `address` that reaches a held
     /// processor's reads.
     pub(super) fn note_spin_transfer(&self, address: u64, len: usize) {
@@ -319,13 +323,16 @@ fn walk_register(
 }
 
 impl State {
-    fn spin_ranges_changed(&self) {
+    /// Watch what every held processor reads: a spin's code and data, and a
+    /// held register loop's code.
+    pub(super) fn spin_ranges_changed(&self) {
         let ranges = self
             .spins
             .held
             .iter()
             .flatten()
             .flat_map(|held| held.reads.iter().copied())
+            .chain(self.register_loops.code())
             .collect();
         *self.memory.spin_watch.ranges.borrow_mut() = ranges;
     }

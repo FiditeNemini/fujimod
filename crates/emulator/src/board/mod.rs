@@ -52,6 +52,7 @@ pub mod preservation;
 #[cfg(test)]
 mod preservation_tests;
 pub mod read_watch;
+mod register_loops;
 #[cfg(test)]
 mod restart_tests;
 pub mod run_report;
@@ -382,6 +383,8 @@ struct State {
     polls: poll_loops::Polls,
     // Host-only: AArch64 processors held in a proven RAM spin.
     spins: spin_wait::Spins,
+    // Host-only: Cortex-A7 processors held in proven counted register loops.
+    register_loops: register_loops::RegisterLoops,
     // Host-only: `Board::mmio_callback_counts`.
     mmio_callback_counts: Rc<RefCell<Vec<u64>>>,
     // Host-only: lets an instruction observer skip interrupt bookkeeping
@@ -1184,6 +1187,7 @@ impl Board {
             run_entries: vec![0; n],
             polls: poll_loops::Polls::new(n),
             spins: spin_wait::Spins::new(n),
+            register_loops: register_loops::RegisterLoops::new(n),
             mmio_callback_counts: mmio_callback_counts.clone(),
             settled: Settled::new(),
             active_slice: None,
@@ -2243,8 +2247,9 @@ impl Board {
             run_timing.begin(timeline.now(), instructions);
         }
         let result = self.execute(until, instruction_limit, pause_after, quantum);
+        let released = self.state.borrow_mut().register_loop_release(&self.cpus);
         let settled = self.state.borrow_mut().spin_settle(&self.cpus);
-        let result = result.and(settled);
+        let result = result.and(released).and(settled);
         {
             let State {
                 run_timing,
@@ -2527,6 +2532,7 @@ impl Board {
                         until.unwrap_or(u64::MAX),
                     )?;
                     let instruction_limit = room.min(cap).min(usize::MAX as u64);
+                    s.register_loop_release(&self.cpus)?;
                     s.spin_settle(&self.cpus)?;
                     drop(s);
                     // Concurrent windows bound peers by their turns instead.
@@ -2610,9 +2616,14 @@ impl Board {
             if budget == 0 {
                 return Err("scheduler made no progress at a device deadline".into());
             }
-            // A processor held in a proven spin, or owing the entries of a
-            // walk out of one, has them accounted instead of run.
-            let budget = match s.spin_turn(&self.cpus, core, budget as u64)? {
+            // A processor held in a proven loop or spin, or owing the entries
+            // of a walk out of one, has them accounted instead of run.
+            let turn = if s.register_loop_turn(&self.cpus, core, budget as u64)? {
+                spin_wait::Turn::Done
+            } else {
+                s.spin_turn(&self.cpus, core, budget as u64)?
+            };
+            let budget = match turn {
                 spin_wait::Turn::Run(budget) => budget as usize,
                 spin_wait::Turn::Done => {
                     self.slice_left
@@ -2987,6 +2998,7 @@ impl Board {
             }
             drop(s);
             self.spin_hold(core, entered >= budget as u64)?;
+            self.register_loop_hold(core, pc, entered >= budget as u64)?;
         }
     }
     /// Install or remove a processor's on-demand board store hook before it

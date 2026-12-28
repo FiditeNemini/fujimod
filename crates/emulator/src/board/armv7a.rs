@@ -1065,3 +1065,5 @@ mod tests {
 mod event_tests;
 #[cfg(test)]
 mod exclusive_tests;
+#[cfg(test)]
+mod register_loop_tests;

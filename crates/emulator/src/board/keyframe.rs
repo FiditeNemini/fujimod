@@ -109,8 +109,8 @@ impl State {
         }
         // A held processor's registers stand at the walk's first state, not
         // at its entry count; only its next turn resumes it.
-        if self.spins.any_held() {
-            return Err("keyframe requires no processor held in a spin".into());
+        if self.spins.any_held() || self.register_loops.holding() {
+            return Err("keyframe requires no processor held in a spin or loop".into());
         }
         Ok(())
     }
@@ -174,6 +174,8 @@ impl State {
             // walk out of a spin executed past the run's end are accounted
             // at the processor's next turn: that debt is board state.
             spins,
+            // Nor held in a register loop, which leaves nothing behind.
+            register_loops: _,
             settled: _,
             active_slice: _,
             code_write_deferred: _,

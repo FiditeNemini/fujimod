@@ -94,6 +94,7 @@ impl Board {
                         counters.extend(&state.mprofile_loops.counters[core]);
                     }
                     counters.extend(state.spins.counters(core));
+                    counters.extend(state.register_loops.counters(core));
                     Ok(json!(counters))
                 })
                 .collect::<Result<Vec<_>, String>>()?,
