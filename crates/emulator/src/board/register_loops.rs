@@ -276,11 +276,12 @@ impl State {
                 None => !runnable,
             }
         });
-        // The turn stays within the proven loop, and the processor would
-        // fetch that loop now.
+        // The turn stays within the proven loop, the processor would fetch
+        // that loop now, and its engine still has no reason to run it.
         let within = loops.held[core].as_ref().is_some_and(|held| {
             self.instructions[core] - held.entered + budget <= held.left
                 && held.fetches(&*cpus[core])
+                && cpus[core].admits_loop_hold(held.start, held.start + held.size as u64 - 1)
         });
         if !stands || !within || self.error.is_some() {
             self.register_loop_release(cpus)?;

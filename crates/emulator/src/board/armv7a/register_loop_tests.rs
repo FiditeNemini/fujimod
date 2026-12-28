@@ -537,3 +537,36 @@ hold_test! {
         assert_held(&accounted, 2000);
     }
 }
+
+hold_test! {
+    /// An interrupt asserted on a processor itself, not through the board's
+    /// interrupt controller, is taken at the processor's next instruction
+    /// like any other: the board does not hold a processor that has one to
+    /// take.
+    fn an_interrupt_asserted_on_the_processor_is_taken() {
+        let programs_ = [
+            (IRQS_MASKED, counting_around(3000, 0, &PLAIN)),
+            (IRQS_ON, counting_around(3000, 0, &PLAIN)),
+        ];
+        let programs = programs(&programs_);
+        // Both processors have finished a slice at this count, and the
+        // first runs next.
+        let asserted = 4 * 496;
+        let accounted = compare(
+            &ENGINES,
+            &|engine| board(engine, &programs, &[]),
+            12 * 496,
+            496,
+            Some(&|board, total| {
+                if total == asserted {
+                    board
+                        .cpu(1)
+                        .unwrap()
+                        .set_interrupt(fujimod_emulator_cpu::Interrupt::Irq, true)
+                        .unwrap();
+                }
+            }),
+        );
+        assert_held(&accounted, 1000);
+    }
+}

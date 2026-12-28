@@ -1365,8 +1365,9 @@ pub trait Cpu {
     }
     /// Whether the execution owner may account a proven loop over the
     /// instructions in `begin..=end` instead of running it: loop acceleration
-    /// is on, and no observer other than the owner's own would see those
-    /// instructions execute. A backend that cannot tell refuses.
+    /// is on, no observer other than the owner's own would see those
+    /// instructions execute, and no interrupt is asserted on the processor
+    /// that it would take. A backend that cannot tell refuses.
     fn admits_loop_hold(&self, _begin: u64, _end: u64) -> bool {
         false
     }
