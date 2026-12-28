@@ -602,3 +602,30 @@ hold_test! {
         }
     }
 }
+
+hold_test! {
+    /// A board asked to accelerate no loops, or only to measure them, holds
+    /// none; asked again to accelerate, it holds.
+    fn the_boards_loop_mode_governs_holds() {
+        use fujimod_emulator_cpu::loops::LoopMode;
+        let programs_ = [
+            (IRQS_MASKED, counting_around(900, 0, &PLAIN)),
+            (IRQS_MASKED, counting_around(700, 3, &PLAIN)),
+        ];
+        let programs = programs(&programs_);
+        let entries = |modes: &[LoopMode]| {
+            let mut board = board("dynarmic", &programs, &[]);
+            for &mode in modes {
+                board.set_loop_mode(mode).unwrap();
+            }
+            run_to(&mut board, 4000, u64::MAX);
+            (held(&board), everything(&board))
+        };
+        let (accelerated, state) = entries(&[]);
+        assert!(accelerated >= 2000, "held only {accelerated} entries");
+        for mode in [LoopMode::Disabled, LoopMode::Measure] {
+            assert_eq!(entries(&[mode]), (0, state.clone()), "{mode:?}");
+            assert_eq!(entries(&[mode, LoopMode::Accelerate]), (accelerated, state.clone()));
+        }
+    }
+}

@@ -87,6 +87,8 @@ pub(super) struct RegisterLoops {
     held: Vec<Option<Held>>,
     holding: bool,
     enabled: bool,
+    /// Whether the board accelerates loops at all.
+    accelerate: bool,
     /// Where each processor's last two turns began.
     starts: Vec<[u64; 2]>,
     /// Turns to let pass before the next proof, and the wait after the next
@@ -102,6 +104,7 @@ impl RegisterLoops {
             held: (0..cores).map(|_| None).collect(),
             holding: false,
             enabled: true,
+            accelerate: true,
             starts: vec![[0, u64::MAX]; cores],
             wait: 0,
             backoff: 0,
@@ -110,6 +113,10 @@ impl RegisterLoops {
     }
     pub(super) fn holding(&self) -> bool {
         self.holding
+    }
+    /// Follow the board's loop mode: only an accelerating board holds.
+    pub(super) fn set_mode(&mut self, mode: fujimod_emulator_cpu::loops::LoopMode) {
+        self.accelerate = mode == fujimod_emulator_cpu::loops::LoopMode::Accelerate;
     }
     pub(super) fn counters(&self, core: usize) -> &BTreeMap<&'static str, u64> {
         &self.counters[core]
@@ -323,6 +330,7 @@ impl Board {
         let starts = &mut s.register_loops.starts[core];
         *starts = [starts[1], start];
         if !s.register_loops.enabled
+            || !s.register_loops.accelerate
             || s.register_loops.holding
             || !ran_budget
             || s.execution_policy != ExecutionPolicy::Exact

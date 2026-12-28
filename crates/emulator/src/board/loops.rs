@@ -75,6 +75,7 @@ impl Board {
             .try_borrow_mut()
             .map_err(|_| "loop mode requires a stopped board")?;
         state.mprofile_loops.mode = mode;
+        state.register_loops.set_mode(mode);
         state.mprofile_loops.bypass = None;
         Ok(())
     }
