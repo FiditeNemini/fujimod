@@ -224,6 +224,15 @@ impl State {
                 set(cpu, Register::Pc, held.start + 4 * index as u64)?;
             }
             self.register_loops.count(core, "loop_register_releases", 1);
+            if entries != 0 {
+                // The processor's entries, as those a run fast-forwards are:
+                // the per-processor totals of a performance report do not
+                // depend on holds.
+                let mut run =
+                    fujimod_perf::engine_run(u8::try_from(core).unwrap_or(u8::MAX), false);
+                run.set_instructions(entries);
+                run.finish(fujimod_perf::EngineEndReason::QuantumOrInstructionBudget);
+            }
         }
         self.spin_ranges_changed();
         Ok(())
