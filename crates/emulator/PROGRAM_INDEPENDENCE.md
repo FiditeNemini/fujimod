@@ -33,6 +33,10 @@ Counted delay loops and loops polling a flag both qualify. The proof uses no
 firmware addresses, task names or RTOS structures, and a regression test
 compares results with the fast-forward disabled.
 
+The board scheduler may apply the same proof, under the same conditions and
+with the same accounting, when every runnable processor stands in a proven
+loop, and then charges their turns without entering the CPU backend.
+
 Recognizing particular code is not a proof. Guessing idle execution from
 nearby opcodes, repeated PCs, task names or scheduling structures is
 forbidden. So is matching a known routine (a library function, a driver, a
