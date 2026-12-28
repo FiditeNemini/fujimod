@@ -5749,7 +5749,8 @@ impl Cpu for Core {
     fn admits_loop_hold(&self, begin: u64, end: u64) -> bool {
         // An asserted IRQ the processor does not mask is taken at its next
         // instruction, whoever asserted it.
-        let takes_irq = self.shared.irq.get() && self.cpsr() & 0x80 == 0;
+        // Shared interrupt pins are live; a run copies their level.
+        let takes_irq = self.shared.live_irq() && self.cpsr() & 0x80 == 0;
         self.loops.mode.get() == fujimod_emulator_cpu::loops::LoopMode::Accelerate
             && !self.loop_observed(begin, end)
             && !takes_irq
