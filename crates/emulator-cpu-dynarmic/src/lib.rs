@@ -5746,6 +5746,10 @@ impl Cpu for Core {
         Ok(())
     }
 
+    fn admits_loop_hold(&self, begin: u64, end: u64) -> bool {
+        self.loops.mode.get() == fujimod_emulator_cpu::loops::LoopMode::Accelerate
+            && !self.loop_observed(begin, end)
+    }
     fn set_loop_mode(&self, mode: fujimod_emulator_cpu::loops::LoopMode) -> Result<(), String> {
         if self.model == Model::CortexM4 && mode != fujimod_emulator_cpu::loops::LoopMode::Disabled
         {

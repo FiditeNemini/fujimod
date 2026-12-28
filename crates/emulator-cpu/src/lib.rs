@@ -1363,6 +1363,13 @@ pub trait Cpu {
     fn set_loop_window(&self, _stable: bool) -> Result<(), String> {
         Ok(())
     }
+    /// Whether the execution owner may account a proven loop over the
+    /// instructions in `begin..=end` instead of running it: loop acceleration
+    /// is on, and no observer other than the owner's own would see those
+    /// instructions execute. A backend that cannot tell refuses.
+    fn admits_loop_hold(&self, _begin: u64, _end: u64) -> bool {
+        false
+    }
     /// The execution owner asks that a run end after a store-exclusive that
     /// succeeds, so runnable peers take their turn before the processor
     /// continues past a lock or flag it has just claimed. A serialized
