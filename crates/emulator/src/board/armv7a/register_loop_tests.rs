@@ -161,3 +161,73 @@ fn a_write_to_a_held_loops_code_takes_effect_at_its_tick() {
     let accounted = check(&programs, &line, 2 * 401 * 20 + 200, 499);
     assert_held(&accounted, 4000);
 }
+
+/// A count down of register arithmetic alone, with no cache operation. Each
+/// round's results follow from the counter and registers the loop leaves alone.
+const PLAIN: [u32; 4] = [
+    0xe187_2810, // orr r2, r7, r0, lsl r8
+    0xe082_a000, // add r10, r2, r0
+    0xe250_0001, // subs r0, r0, #1
+    0xaaff_fffb, // bge to the orr
+];
+/// A count down that sums into a register it also reads: a round's result
+/// depends on the rounds before it, which the proof does not follow.
+const SUMMING: [u32; 4] = [
+    0xe08a_a000, // add r10, r10, r0
+    0xe029_900a, // eor r9, r9, r10
+    0xe250_0001, // subs r0, r0, #1
+    0xaaff_fffb, // bge to the add
+];
+/// The same count down with a load in every round.
+const LOADING: [u32; 4] = [
+    0xe08a_a000, // add r10, r10, r0
+    0xe59f_9000, // ldr r9, [pc]
+    0xe250_0001, // subs r0, r0, #1
+    0xaaff_fffb, // bge to the add
+];
+const NOP: u32 = 0xe1a0_0000;
+
+/// Count down from `rounds` around `body` after `pad` more instructions,
+/// then wait for good.
+fn counting_around(rounds: u32, pad: usize, body: &[u32]) -> Vec<u32> {
+    let mut words = vec![0xe300_0000 | (rounds >> 12) << 16 | rounds & 0xfff]; // movw r0, #rounds
+    words.extend(std::iter::repeat_n(NOP, pad));
+    words.extend(body);
+    words.extend([WFI, 0xeaff_fffd]); // and back to the WFI
+    words
+}
+
+/// The proof is of the instructions, not of a place or a known routine: a
+/// plain count down that does no cache maintenance is held wherever it lies
+/// in its program, and passes through the states of running it.
+#[test]
+fn any_register_count_down_is_held_wherever_it_lies() {
+    let shapes = [(2000u32, 0usize), (2600, 3), (1800, 7)];
+    let programs: Vec<_> = shapes
+        .iter()
+        .map(|&(rounds, pad)| (IRQS_MASKED, counting_around(rounds, pad, &PLAIN)))
+        .collect();
+    let entries: u64 = shapes
+        .iter()
+        .map(|&(rounds, pad)| 1 + pad as u64 + (u64::from(rounds) + 1) * 4)
+        .sum();
+    let accounted = check(&programs, &[], entries + 64, 997);
+    assert_held(&accounted, entries / 2);
+}
+
+/// Loops of the same shape that the proof does not cover are never held, and
+/// run as they always did: one that reads memory in every round, and one
+/// whose rounds depend on each other.
+#[test]
+fn a_count_down_the_proof_does_not_cover_is_never_held() {
+    for body in [LOADING, SUMMING] {
+        let programs: Vec<_> = [2000u32, 2600, 1800]
+            .into_iter()
+            .map(|rounds| (IRQS_MASKED, counting_around(rounds, 0, &body)))
+            .collect();
+        let accounted = check(&programs, &[], 3 * 2700 * 4, 997);
+        for (engine, entries) in accounted {
+            assert_eq!(entries, 0, "{engine} held a loop without a proof");
+        }
+    }
+}
