@@ -2,7 +2,8 @@
 //! instruction space and Thumb instructions under an ITSTATE that holds the
 //! condition, on Dynarmic against Unicorn. The JIT asserts, which ends the
 //! process, where a translation goes wrong, so every comparison runs in a
-//! child process and a failure names the word it stopped on.
+//! child process and a failure names the word it stopped on. A BLX of that
+//! space may leave the memory, so runs that end on such a branch are here too.
 #![cfg(all(
     feature = "jit",
     any(target_arch = "aarch64", target_arch = "x86_64"),
@@ -379,19 +380,62 @@ fn sampled_unconditional_arm_words_run_as_on_unicorn() {
     in_child("arm_sample");
 }
 
-/// The first 2,048 of the sample with their condition set to 0b1111. A BLX
-/// keeps to targets inside the memory: a fetch beyond it is reported by one
-/// engine as the branch ends and by the other as its target is entered.
+/// The first 2,048 of the sample with their condition set to 0b1111.
 #[test]
 #[ignore = "run in a child process by sampled_unconditional_arm_words_run_as_on_unicorn"]
 fn arm_sample() {
     let mut engines = [Engine::unicorn(), Engine::dynarmic()];
     for word in sample().take(2048) {
-        let mut word = word | 0xf000_0000;
-        if word >> 25 == 0x7d {
-            word &= 0xff00_03ff;
+        compare_arm(&mut engines, "sampled word", word | 0xf000_0000);
+    }
+}
+
+#[test]
+fn a_run_ends_on_the_fetch_its_last_instruction_leaves_for() {
+    in_child("leaving");
+}
+
+/// A run whose last instruction leaves the memory reports the fetch as it
+/// ends, not as the next run begins. The last program enters a 32-bit Thumb
+/// instruction of which only the first half is inside the memory.
+#[test]
+#[ignore = "run in a child process by a_run_ends_on_the_fetch_its_last_instruction_leaves_for"]
+fn leaving() {
+    let mut engines = [Engine::unicorn(), Engine::dynarmic()];
+    let end = SIZE as u32;
+    for (what, last, target, cpsr) in [
+        ("B", 0xea00_fffc, 0x4_1014, ARM),
+        ("BL", 0xeb00_fffc, 0x4_1014, ARM),
+        ("BLX", 0xfa00_fffc, 0x4_1014, THUMB),
+        ("BLX to a halfword", 0xfb00_fffc, 0x4_1016, THUMB),
+        ("MOV pc", 0xe3a0_f601, 0x10_0000, ARM),
+        ("BX to Thumb", 0xe12f_ff11, 0x10_0000, THUMB),
+        ("BX to half an instruction", 0xe12f_ff12, end - 2, THUMB),
+    ] {
+        let code = arm_code(&[
+            0xe3a0_1601, // mov r1, #0x100000
+            0xe381_1001, // orr r1, r1, #1
+            0xe3a0_2801, // mov r2, #0x10000
+            0xe242_2001, // sub r2, r2, #1
+            0xe3a0_3a0f, // mov r3, #0xf000
+            0xe383_304f, // orr r3, r3, #0x4f
+            0xe142_30b1, // strh r3, [r2, #-1]
+            last,
+        ]);
+        for mode in [Mode::Step, Mode::Window, Mode::Interactive] {
+            for count in [8, 9] {
+                let what = format!("{what}, {count} instructions, {mode:?}");
+                announce(&what);
+                let [unicorn, dynarmic] = on_both(&mut engines, &code, ARM, count, mode);
+                assert_same(&what, &unicorn, &dynarmic);
+                assert_eq!(dynarmic.result, "fetch-unmapped", "{what}");
+                assert_eq!(
+                    (dynarmic.entries, dynarmic.registers[15], dynarmic.cpsr),
+                    (8, target, cpsr),
+                    "{what}"
+                );
+            }
         }
-        compare_arm(&mut engines, "sampled word", word);
     }
 }
 

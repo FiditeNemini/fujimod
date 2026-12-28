@@ -5204,6 +5204,34 @@ impl Cpu for Core {
                     self.shared.notify_exception(arm::Exception::Irq);
                     return Ok(Exit::Stopped);
                 }
+                // Unicorn finds its budget spent at the entry of the next
+                // block, which it has fetched by then: a run whose last
+                // instruction leaves executable memory ends on that fetch.
+                // Left to the next run, the owner would map a page that
+                // offers execution a turn of the peers later. A fetch the
+                // translation tables refuse stays with the next run.
+                let pc = unsafe { ffi::dynarmic_get_reg(self.inst, 15) };
+                if self.model == Model::CortexA7 && request.until != Some(u64::from(pc)) {
+                    let fetch = |address: u32| {
+                        let fetched = if allow_batch {
+                            self.shared.fetch_with_cached_page(address)
+                        } else {
+                            self.shared.fetch(address)
+                        };
+                        fetched.map_err(|message| ExecutionError::Memory {
+                            fault: Fault::FetchUnmapped,
+                            message,
+                        })
+                    };
+                    let thumb = unsafe { ffi::dynarmic_get_cpsr(self.inst) } & 0x20 != 0;
+                    if let Ok(word) = fetch(pc & !3)?
+                        && thumb
+                        && pc & 2 != 0
+                        && athumb::wide((word >> 16) as u16)
+                    {
+                        fetch(pc.wrapping_add(2))?;
+                    }
+                }
                 break ffi::DynarmicExitReason::Timeout;
             }
             self.shared
@@ -10100,7 +10128,8 @@ mod tests {
             (0xe0c0_20f8, 8),       // strd r2, r3, [r0], #8
         ] {
             let cpu = Core::new(Model::CortexA7).unwrap();
-            cpu.map_zeroed(0x1000, 0x1000, 7).unwrap();
+            // The run ends on a fetch of the word after it.
+            cpu.map_zeroed(0x1000, 0x2000, 7).unwrap();
             cpu.map_zeroed(0x1_0000, 0x1_0000, 7).unwrap();
             let code = [word.to_le_bytes(); RUN].concat();
             cpu.write_memory(0x1000, &code).unwrap();
