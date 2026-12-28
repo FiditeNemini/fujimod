@@ -4,6 +4,7 @@
 //! the same states.
 use super::event_tests::{Drive, IRQS_ON, Program, WFI, board, everything, run_to};
 use super::*;
+use crate::board::factory;
 use serde_json::Value;
 
 const IRQS_MASKED: u32 = 0xd3;
@@ -35,17 +36,33 @@ fn counting(rounds: u32) -> Vec<u32> {
     words
 }
 
-fn engines() -> Vec<&'static str> {
-    let mut engines = vec!["unicorn"];
-    if cfg!(all(
-        feature = "dynarmic",
-        target_arch = "aarch64",
-        any(target_os = "linux", target_os = "macos")
-    )) {
-        engines.push("dynarmic");
-    }
-    engines
+/// Holds need an engine that admits them, which is Dynarmic: where a build
+/// has none, these tests are reported as ignored instead of passing without
+/// holding anything.
+macro_rules! hold_test {
+    ($(#[$meta:meta])* fn $name:ident() $body:block) => {
+        $(#[$meta])*
+        #[test]
+        #[cfg_attr(
+            not(all(
+                feature = "dynarmic",
+                any(target_arch = "aarch64", target_arch = "x86_64"),
+                any(target_os = "linux", target_os = "macos", target_os = "windows")
+            )),
+            ignore = "held loops need the Dynarmic engine, which this build does not have"
+        )]
+        fn $name() $body
+    };
 }
+
+/// The engine that never holds, and the one that does.
+const ENGINES: [&str; 2] = ["unicorn", "dynarmic"];
+
+/// Instructions asked for in one call: all that are left to the next state
+/// the test looks at, and two sizes that cut the way there elsewhere.
+const CALLS: [u64; 3] = [u64::MAX, 211, 61];
+
+type Seen = (Value, Vec<u64>, [u8; 8]);
 
 /// Entries the board accounted for held loops.
 fn held(board: &Board) -> u64 {
@@ -58,45 +75,63 @@ fn held(board: &Board) -> u64 {
         .sum()
 }
 
-/// Run the programs to `end` board instructions on every engine, with and
-/// without holds, in calls of each of `steps` instructions. Every way must
-/// pass through the same states at every multiple of `every` instructions.
-/// Returns the entries each engine accounted for held loops when holding.
-fn check(
-    programs: &[(u32, Vec<u32>)],
-    line: &[(u64, Drive)],
+/// Run the board `build` makes to `end` board instructions on each of
+/// `engines`, with and without holds, in calls of each of `CALLS`
+/// instructions. Every way must pass through the same states at every
+/// multiple of `every` instructions and at the end; `at`, if any, then acts
+/// on the stopped board. Without `at`, one more run goes to the end in a
+/// single call and must end in the same state. Returns the entries each
+/// engine accounted for held loops when holding.
+fn compare(
+    engines: &[&'static str],
+    build: &dyn Fn(&str) -> Board,
     end: u64,
     every: u64,
+    at: Option<&dyn Fn(&mut Board, u64)>,
 ) -> Vec<(&'static str, u64)> {
-    let programs: Vec<_> = programs
-        .iter()
-        .map(|(cpsr, words)| Program {
-            cpsr: *cpsr,
-            r1: 0,
-            words,
-        })
-        .collect();
-    let mut reference: Option<(String, Vec<(Value, Vec<u64>, [u8; 8])>)> = None;
+    assert!(factory::dynarmic_available());
+    let totals: Vec<u64> = (every..end).step_by(every as usize).chain([end]).collect();
+    let mut reference: Option<(String, Vec<Seen>)> = None;
     let mut accounted = vec![];
-    for engine in engines() {
+    for &engine in engines {
         for holds in [false, true] {
-            for step in [u64::MAX, 1000, 61] {
-                let mut board = board(engine, &programs, line);
+            for call in CALLS
+                .into_iter()
+                .map(Some)
+                .chain(at.is_none().then_some(None))
+            {
+                let mut board = build(engine);
                 board.set_register_loop_holds(holds);
                 let mut states = vec![];
-                for total in (every..=end).step_by(every as usize) {
-                    run_to(&mut board, total, step);
-                    states.push(everything(&board));
-                }
-                let run = format!("{engine}, holds {holds}, {step} a call");
+                let run = match call {
+                    Some(call) => {
+                        for &total in &totals {
+                            run_to(&mut board, total, call);
+                            states.push(everything(&board));
+                            if let Some(at) = at {
+                                at(&mut board, total);
+                            }
+                        }
+                        format!("{engine}, holds {holds}, {call} a call")
+                    }
+                    None => {
+                        run_to(&mut board, end, u64::MAX);
+                        states.push(everything(&board));
+                        format!("{engine}, holds {holds}, one call")
+                    }
+                };
                 if !holds {
                     assert_eq!(held(&board), 0, "{run}");
-                } else if step == u64::MAX {
+                } else if call == Some(u64::MAX) {
                     accounted.push((engine, held(&board)));
                 }
                 match &reference {
                     None => reference = Some((run, states)),
+                    Some((first, expected)) if call.is_none() => {
+                        assert_eq!(states.last(), expected.last(), "{run} against {first}");
+                    }
                     Some((first, expected)) => {
+                        assert_eq!(states.len(), expected.len());
                         for (at, (state, expected)) in states.iter().zip(expected).enumerate() {
                             assert_eq!(state, expected, "{run} against {first}, state {at}");
                         }
@@ -108,58 +143,91 @@ fn check(
     accounted
 }
 
-/// An engine that admits holds accounted most of the loops' entries.
+fn programs(programs: &[(u32, Vec<u32>)]) -> Vec<Program<'_>> {
+    programs
+        .iter()
+        .map(|(cpsr, words)| Program {
+            cpsr: *cpsr,
+            r1: 0,
+            words,
+        })
+        .collect()
+}
+
+/// `compare` for programs on the plain board, on both engines.
+fn check(
+    programs_: &[(u32, Vec<u32>)],
+    line: &[(u64, Drive)],
+    end: u64,
+    every: u64,
+) -> Vec<(&'static str, u64)> {
+    let programs = programs(programs_);
+    compare(
+        &ENGINES,
+        &|engine| board(engine, &programs, line),
+        end,
+        every,
+        None,
+    )
+}
+
+/// The engine that admits holds accounted at least this many of the loops'
+/// entries.
 fn assert_held(accounted: &[(&'static str, u64)], at_least: u64) {
-    for &(engine, entries) in accounted {
-        if engine == "dynarmic" {
-            assert!(entries >= at_least, "{engine} held only {entries} entries");
+    let entries: Vec<_> = accounted
+        .iter()
+        .filter(|(engine, _)| *engine == "dynarmic")
+        .collect();
+    assert_eq!(entries.len(), 1, "{accounted:?}");
+    assert!(entries[0].1 >= at_least, "{accounted:?}");
+}
+
+hold_test! {
+    /// Three processors count down different distances. Each leaves its loop at
+    /// its own time and the rest are held again.
+    fn held_loops_pass_through_the_states_of_running_them() {
+        let programs: Vec<_> = [300, 420, 260]
+            .into_iter()
+            .map(|rounds| (IRQS_MASKED, counting(rounds)))
+            .collect();
+        let entries: u64 = [300u64, 420, 260]
+            .iter()
+            .map(|rounds| PREFIX + (rounds + 1) * 20)
+            .sum();
+        let accounted = check(&programs, &[], entries + 64, 997);
+        assert_held(&accounted, entries / 2);
+    }
+}
+
+hold_test! {
+    /// An interrupt a held processor takes runs its handler at the same
+    /// instruction as without holds; one it masks leaves it held.
+    fn an_interrupt_reaches_a_held_processor_at_its_instruction() {
+        let line = [(2001, Drive::Pulse), (5003, Drive::Pulse)];
+        for first in [IRQS_ON, IRQS_MASKED] {
+            let programs = [
+                (first, counting(400)),
+                (IRQS_ON, counting(400)),
+                (IRQS_MASKED, counting(400)),
+            ];
+            let accounted = check(&programs, &line, 3 * 401 * 20 + 200, 499);
+            assert_held(&accounted, 3 * 400 * 20 / 2);
         }
     }
 }
 
-/// Three processors count down different distances. Each leaves its loop at
-/// its own time and the rest are held again.
-#[test]
-fn held_loops_pass_through_the_states_of_running_them() {
-    let programs: Vec<_> = [300, 420, 260]
-        .into_iter()
-        .map(|rounds| (IRQS_MASKED, counting(rounds)))
-        .collect();
-    let entries: u64 = [300u64, 420, 260]
-        .iter()
-        .map(|rounds| PREFIX + (rounds + 1) * 20)
-        .sum();
-    let accounted = check(&programs, &[], entries + 64, 997);
-    assert_held(&accounted, entries / 2);
-}
-
-/// An interrupt a held processor takes runs its handler at the same
-/// instruction as without holds; one it masks leaves it held.
-#[test]
-fn an_interrupt_reaches_a_held_processor_at_its_instruction() {
-    let line = [(2001, Drive::Pulse), (5003, Drive::Pulse)];
-    for first in [IRQS_ON, IRQS_MASKED] {
-        let programs = [
-            (first, counting(400)),
-            (IRQS_ON, counting(400)),
-            (IRQS_MASKED, counting(400)),
-        ];
-        let accounted = check(&programs, &line, 3 * 401 * 20 + 200, 499);
-        assert_held(&accounted, 3 * 400 * 20 / 2);
+hold_test! {
+    /// A device writes an instruction of a held loop: its processor executes the
+    /// new instruction from its next turn on. The loop it makes no longer
+    /// proves, so no processor is held after the write.
+    fn a_write_to_a_held_loops_code_takes_effect_at_its_tick() {
+        // ADD r10, r10, r0 in the place of the second processor's ADD r10, r2, r0.
+        let address = 0x2000 + 4 * (PREFIX + 5);
+        let line = [(3001, Drive::Store(address, 0xe08a_a000))];
+        let programs = [(IRQS_MASKED, counting(400)), (IRQS_MASKED, counting(400))];
+        let accounted = check(&programs, &line, 2 * 401 * 20 + 200, 499);
+        assert_held(&accounted, 4000);
     }
-}
-
-/// A device writes an instruction of a held loop: its processor executes the
-/// new instruction from its next turn on. The loop it makes no longer
-/// proves, so no processor is held after the write.
-#[test]
-fn a_write_to_a_held_loops_code_takes_effect_at_its_tick() {
-    // ADD r10, r10, r0 in the place of the second processor's ADD r10, r2, r0.
-    let address = 0x2000 + 4 * (PREFIX + 5);
-    let line = [(3001, Drive::Store(address, 0xe08a_a000))];
-    let programs = [(IRQS_MASKED, counting(400)), (IRQS_MASKED, counting(400))];
-    let accounted = check(&programs, &line, 2 * 401 * 20 + 200, 499);
-    assert_held(&accounted, 4000);
 }
 
 /// A count down of register arithmetic alone, with no cache operation. Each
@@ -197,37 +265,39 @@ fn counting_around(rounds: u32, pad: usize, body: &[u32]) -> Vec<u32> {
     words
 }
 
-/// The proof is of the instructions, not of a place or a known routine: a
-/// plain count down that does no cache maintenance is held wherever it lies
-/// in its program, and passes through the states of running it.
-#[test]
-fn any_register_count_down_is_held_wherever_it_lies() {
-    let shapes = [(2000u32, 0usize), (2600, 3), (1800, 7)];
-    let programs: Vec<_> = shapes
-        .iter()
-        .map(|&(rounds, pad)| (IRQS_MASKED, counting_around(rounds, pad, &PLAIN)))
-        .collect();
-    let entries: u64 = shapes
-        .iter()
-        .map(|&(rounds, pad)| 1 + pad as u64 + (u64::from(rounds) + 1) * 4)
-        .sum();
-    let accounted = check(&programs, &[], entries + 64, 997);
-    assert_held(&accounted, entries / 2);
+hold_test! {
+    /// The proof is of the instructions, not of a place or a known routine: a
+    /// plain count down that does no cache maintenance is held wherever it lies
+    /// in its program, and passes through the states of running it.
+    fn any_register_count_down_is_held_wherever_it_lies() {
+        let shapes = [(2000u32, 0usize), (2600, 3), (1800, 7)];
+        let programs: Vec<_> = shapes
+            .iter()
+            .map(|&(rounds, pad)| (IRQS_MASKED, counting_around(rounds, pad, &PLAIN)))
+            .collect();
+        let entries: u64 = shapes
+            .iter()
+            .map(|&(rounds, pad)| 1 + pad as u64 + (u64::from(rounds) + 1) * 4)
+            .sum();
+        let accounted = check(&programs, &[], entries + 64, 997);
+        assert_held(&accounted, entries / 2);
+    }
 }
 
-/// Loops of the same shape that the proof does not cover are never held, and
-/// run as they always did: one that reads memory in every round, and one
-/// whose rounds depend on each other.
-#[test]
-fn a_count_down_the_proof_does_not_cover_is_never_held() {
-    for body in [LOADING, SUMMING] {
-        let programs: Vec<_> = [2000u32, 2600, 1800]
-            .into_iter()
-            .map(|rounds| (IRQS_MASKED, counting_around(rounds, 0, &body)))
-            .collect();
-        let accounted = check(&programs, &[], 3 * 2700 * 4, 997);
-        for (engine, entries) in accounted {
-            assert_eq!(entries, 0, "{engine} held a loop without a proof");
+hold_test! {
+    /// Loops of the same shape that the proof does not cover are never held, and
+    /// run as they always did: one that reads memory in every round, and one
+    /// whose rounds depend on each other.
+    fn a_count_down_the_proof_does_not_cover_is_never_held() {
+        for body in [LOADING, SUMMING] {
+            let programs: Vec<_> = [2000u32, 2600, 1800]
+                .into_iter()
+                .map(|rounds| (IRQS_MASKED, counting_around(rounds, 0, &body)))
+                .collect();
+            let accounted = check(&programs, &[], 3 * 2700 * 4, 997);
+            for (engine, entries) in accounted {
+                assert_eq!(entries, 0, "{engine} held a loop without a proof");
+            }
         }
     }
 }

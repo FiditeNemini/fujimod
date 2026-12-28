@@ -44,6 +44,8 @@ pub(super) enum Drive {
     Level(bool),
     /// Write a word to RAM instead, as a DMA transfer does.
     Store(u64, u32),
+    /// Switch a memory decoder to another of its choices instead.
+    Select(usize, usize),
 }
 /// Drives its interrupt line at guest ticks, in order.
 struct Line(Vec<(u64, Drive)>);
@@ -64,6 +66,7 @@ impl Device for Line {
                 Drive::Pulse => cx.pulse_irq(DEVICE_LINE),
                 Drive::Level(high) => cx.set_irq(DEVICE_LINE, high),
                 Drive::Store(address, word) => cx.ram_write(address, &word.to_le_bytes()).unwrap(),
+                Drive::Select(decoder, choice) => cx.select_memory(decoder, choice).unwrap(),
             }
         }
     }
@@ -98,9 +101,43 @@ pub(super) fn runs() -> Vec<(&'static str, u64)> {
         .collect()
 }
 
+/// Where a board's memory lies when it is not one RAM every core sees at its
+/// physical addresses.
+pub(super) struct Layout {
+    pub(super) ram: u64,
+    /// The graph's processor mappings and memory decoders.
+    pub(super) mappings: Value,
+    pub(super) decoders: Value,
+    /// Where each core starts.
+    pub(super) starts: Vec<u64>,
+    /// More words to load at physical addresses.
+    pub(super) images: Vec<(u64, Vec<u32>)>,
+}
+
 /// Exact Cortex-A7 cores on a GICv2 whose interrupts are all enabled. Core n
 /// starts at 0x1000 * (n + 1); all share the handler at the IRQ vector.
 pub(super) fn board(engine: &str, programs: &[Program], line: &[(u64, Drive)]) -> Board {
+    let cores = programs.len();
+    let layout = Layout {
+        ram: 0x4000,
+        mappings: (0..cores)
+            .map(|core| json!({"core":core,"address":0,"physical":0,"size":0x4000,"permissions":7}))
+            .collect(),
+        decoders: json!([]),
+        starts: (1..=cores as u64).map(|core| 0x1000 * core).collect(),
+        images: vec![],
+    };
+    board_in(engine, programs, line, &layout)
+}
+
+/// The same board with its memory laid out as `layout` says. Each program is
+/// still loaded at physical 0x1000 * (n + 1).
+pub(super) fn board_in(
+    engine: &str,
+    programs: &[Program],
+    line: &[(u64, Drive)],
+    layout: &Layout,
+) -> Board {
     let cores = programs.len();
     let processors: Vec<_> = programs
         .iter()
@@ -110,7 +147,7 @@ pub(super) fn board(engine: &str, programs: &[Program], line: &[(u64, Drive)]) -
                 "model":"cortex-a7", "cpu_backend":engine, "released":true,
                 "mprofile":null, "rprofile":null,
                 "registers":[
-                    ["Pc",0x1000 * (core + 1)],["Pstate",program.cpsr],
+                    ["Pc",layout.starts[core]],["Pstate",program.cpsr],
                     [{"Arm32":{"R":0}},DISTRIBUTOR],[{"Arm32":{"R":1}},program.r1],
                     [{"Arm32":{"R":2}},DATA],[{"Arm32":{"R":4}},CPU_INTERFACE],
                     [{"Arm32":{"R":9}},5],[{"Arm32":{"R":11}},IRQS_ON]
@@ -119,10 +156,10 @@ pub(super) fn board(engine: &str, programs: &[Program], line: &[(u64, Drive)]) -
         })
         .collect();
     let graph: factory::Graph = serde_json::from_value(json!({
-        "processors":processors,"ram":[{"base":0,"size":0x4000}],
-        "mappings":(0..cores).map(|core|json!({"core":core,"address":0,"physical":0,"size":0x4000,"permissions":7})).collect::<Vec<_>>(),
-        "dma_mappings":[{"address":0,"physical":0,"size":0x4000,"permissions":3}],
-        "peripherals":[],"decoders":[],"instructions_per_tick":[1,1]
+        "processors":processors,"ram":[{"base":0,"size":layout.ram}],
+        "mappings":layout.mappings,
+        "dma_mappings":[{"address":0,"physical":0,"size":layout.ram,"permissions":3}],
+        "peripherals":[],"decoders":layout.decoders,"instructions_per_tick":[1,1]
     }))
     .unwrap();
     let mut interrupts = InterruptMap {
@@ -176,6 +213,9 @@ pub(super) fn board(engine: &str, programs: &[Program], line: &[(u64, Drive)]) -
     load(0x18, &HANDLER);
     for (core, program) in programs.iter().enumerate() {
         load(0x1000 * (core as u64 + 1), program.words);
+    }
+    for (address, words) in &layout.images {
+        load(*address, words);
     }
     board
 }
