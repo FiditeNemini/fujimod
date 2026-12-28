@@ -95,6 +95,16 @@ pub struct RegisterLoop {
     instructions: u64,
     inputs: u16,
     writes: u16,
+    /// One step per instruction word of the loop, the loop's branch last.
+    steps: Vec<Step>,
+}
+
+/// One instruction of a register loop.
+#[derive(Clone, Copy)]
+enum Step {
+    Op(Op),
+    /// A BGE back to the step with this index.
+    Back(usize),
 }
 
 impl RegisterLoop {
@@ -211,9 +221,21 @@ impl RegisterLoop {
             return None;
         }
 
+        let mut steps: Vec<_> = before.iter().copied().map(Step::Op).collect();
+        if let Some((_, child)) = &inner {
+            let base = steps.len();
+            steps.extend(child.steps.iter().map(|&step| match step {
+                Step::Back(target) => Step::Back(base + target),
+                step => step,
+            }));
+        }
+        steps.extend(after.iter().copied().map(Step::Op));
+        steps.push(Step::Back(0));
+
         Some(Self {
             counter,
             instructions: (before.len() + after.len() + 1) as u64,
+            steps,
             before,
             inner,
             after,
@@ -237,6 +259,74 @@ impl RegisterLoop {
         }
         let state = self.evaluate(state, counter - (count - 1) as u32)?;
         Some((state, count * cost))
+    }
+
+    /// Instruction words of the loop, its branch included.
+    pub fn words(&self) -> usize {
+        self.steps.len()
+    }
+
+    /// Entries a processor at instruction `index` of the loop executes from
+    /// `state` until it stands at the loop's own branch with the branch not
+    /// taken: until then it executes nothing but the loop. `None` when that
+    /// takes more than `limit` single instructions to establish.
+    pub fn entries_left(&self, mut state: State, mut index: usize, limit: u64) -> Option<u64> {
+        let branch = self.steps.len() - 1;
+        let mut entries = 0;
+        while index != branch {
+            if entries == limit {
+                return None;
+            }
+            (state, index) = self.step(state, index)?;
+            entries += 1;
+        }
+        if !crate::arm::condition_passes(10, state.cpsr) {
+            return Some(entries);
+        }
+        let rounds = Self::iterations(state.registers[self.counter])?;
+        entries.checked_add(rounds.checked_mul(self.cost(state)?)?)
+    }
+
+    /// The state and instruction index `entries` entries after `state` at
+    /// instruction `index`. `entries` may not exceed `entries_left`.
+    pub fn after(
+        &self,
+        mut state: State,
+        mut index: usize,
+        mut entries: u64,
+    ) -> Option<(State, usize)> {
+        let branch = self.steps.len() - 1;
+        while entries != 0 {
+            // Whole iterations from the taken branch come in one step.
+            if index == branch
+                && let Some((next, used)) = self.advance(state, entries)
+            {
+                state = next;
+                entries -= used;
+                continue;
+            }
+            (state, index) = self.step(state, index)?;
+            if index > branch {
+                return None;
+            }
+            entries -= 1;
+        }
+        Some((state, index))
+    }
+
+    /// Execute the instruction at `index`.
+    fn step(&self, state: State, index: usize) -> Option<(State, usize)> {
+        match *self.steps.get(index)? {
+            Step::Op(op) => Some((Proof::apply_ops(state, &[op], |_, _| None).ok()?, index + 1)),
+            Step::Back(target) => Some((
+                state,
+                if crate::arm::condition_passes(10, state.cpsr) {
+                    target
+                } else {
+                    index + 1
+                },
+            )),
+        }
     }
 
     fn iterations(counter: u32) -> Option<u64> {
@@ -344,6 +434,51 @@ mod tests {
         assert_eq!(after.registers[6], 7);
         assert_eq!(after.cpsr, 0x8000_00d3);
         assert!(proof.advance(after, 99).is_none());
+    }
+
+    /// From every position of the nested loop, the entries left and the
+    /// state after any number of them are those of single instructions.
+    #[test]
+    fn positions_inside_the_loop_follow_single_instructions() {
+        let proof = decode(NESTED, armv7a::data_cache_set_way).unwrap();
+        assert_eq!(proof.words(), 8);
+        let mut start = State {
+            registers: [0; 15],
+            cpsr: 0x6000_00d3,
+        };
+        start.registers[0] = 5;
+        start.registers[3] = 3;
+        start.registers[4] = 7;
+        start.registers[5] = 3;
+        // Every position until the outer branch is not taken.
+        let mut walk = vec![(start, 0)];
+        loop {
+            let &(state, index) = walk.last().unwrap();
+            if index == 7 && !crate::arm::condition_passes(10, state.cpsr) {
+                break;
+            }
+            walk.push(proof.step(state, index).unwrap());
+        }
+        let total = walk.len() as u64 - 1;
+        // Six outer iterations of 4 * 4 + 4 instructions, less the first branch.
+        assert_eq!(total, 6 * 20 - 1);
+        for (at, &(state, index)) in walk.iter().enumerate() {
+            let left = total - at as u64;
+            assert_eq!(proof.entries_left(state, index, 64), Some(left), "{at}");
+            for entries in [0, 1, 2, 7, 19, 20, 21, 40, 63, 64, left] {
+                if entries <= left {
+                    assert_eq!(
+                        proof.after(state, index, entries),
+                        Some(walk[at + entries as usize]),
+                        "{entries} entries from {at}"
+                    );
+                }
+            }
+        }
+        // Past the loop there is no state to give.
+        assert!(proof.after(start, 0, total + 1).is_none());
+        // A position too far from the outer branch to establish.
+        assert!(proof.entries_left(start, 0, 3).is_none());
     }
 
     #[test]
