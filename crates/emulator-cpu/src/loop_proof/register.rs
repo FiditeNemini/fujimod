@@ -481,6 +481,39 @@ mod tests {
         assert!(proof.entries_left(start, 0, 3).is_none());
     }
 
+    /// MOV and MVN with a first-operand field that is not zero are not those
+    /// instructions, in their immediate, register and register-shifted forms
+    /// alike: no loop with such a word proves.
+    #[test]
+    fn refuses_mov_and_mvn_words_with_a_first_operand() {
+        // MOV r2,#1; MOV r2,r3; MOV r2,r3,LSL r5 and the same three MVN.
+        let forms = [
+            0xe3a0_2001u32,
+            0xe1a0_2003,
+            0xe1a0_2513,
+            0xe3e0_2001,
+            0xe1e0_2003,
+            0xe1e0_2513,
+        ];
+        for form in forms {
+            let counted = |word: u32| {
+                let bytes: Vec<_> = [word, 0xe250_0001, 0xaaff_fffc] // subs r0, r0, #1; bge
+                    .into_iter()
+                    .flat_map(u32::to_le_bytes)
+                    .collect();
+                RegisterLoop::decode(0x4000, &bytes, |_| false)
+            };
+            assert!(counted(form).is_some(), "{form:#010x}");
+            for first in 1..15 {
+                let word = form | first << 16;
+                assert!(counted(word).is_none(), "{word:#010x}");
+                let mut nested = NESTED;
+                nested[5] = word;
+                assert!(decode(nested, armv7a::data_cache_set_way).is_none());
+            }
+        }
+    }
+
     #[test]
     fn refuses_unmodeled_system_effects_stores_and_variant_nested_counts() {
         assert!(decode(NESTED, |_| false).is_none());

@@ -46,6 +46,11 @@ pub(super) fn decode(word: u32) -> Option<Op> {
     if (8..=11).contains(&opcode) && (!flags || dst != 0) {
         return None;
     }
+    // MOV and MVN have no first operand: its field is zero, and a word with
+    // anything else there is not theirs.
+    if matches!(opcode, 13 | 15) && lhs != 0 {
+        return None;
+    }
     let rhs = if word & (1 << 25) != 0 {
         let rotate = ((word >> 8) & 15) * 2;
         let value = (word & 255).rotate_right(rotate);

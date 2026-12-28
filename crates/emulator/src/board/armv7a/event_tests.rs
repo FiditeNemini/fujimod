@@ -20,7 +20,7 @@ const DEVICE_LINE: u32 = 32;
 /// Supervisor mode with IRQs taken, and with IRQs masked.
 pub(super) const IRQS_ON: u32 = 0x53;
 const IRQS_MASKED: u32 = 0xd3;
-const QUANTUM: usize = 8;
+pub(super) const QUANTUM: usize = 8;
 
 const WFE: u32 = 0xe320_f002;
 pub(super) const WFI: u32 = 0xe320_f003;

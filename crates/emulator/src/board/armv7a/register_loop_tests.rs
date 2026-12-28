@@ -2,7 +2,9 @@
 //! their turns are accounted instead of run. Held or run, on every CPU
 //! engine and however the run is cut into calls, the board passes through
 //! the same states.
-use super::event_tests::{Drive, IRQS_ON, Program, WFI, board, everything, run_to};
+use super::event_tests::{
+    Drive, IRQS_ON, Layout, Program, QUANTUM, WFI, board, board_in, everything, run_to,
+};
 use super::*;
 use crate::board::factory;
 use serde_json::Value;
@@ -299,5 +301,56 @@ hold_test! {
                 assert_eq!(entries, 0, "{engine} held a loop without a proof");
             }
         }
+    }
+}
+
+/// The Dynarmic board's states at every `every` instructions up to `end`, or
+/// the error that ended its run, with holds and without.
+fn dynarmic_states(
+    build: &dyn Fn() -> Board,
+    end: u64,
+    every: u64,
+) -> [(Vec<Seen>, Option<String>, u64); 2] {
+    [false, true].map(|holds| {
+        let mut board = build();
+        board.set_register_loop_holds(holds);
+        let mut states = vec![];
+        let mut error = None;
+        for _ in (0..end).step_by(every as usize) {
+            match board.run_for_instructions(every, QUANTUM) {
+                Ok(_) => states.push(everything(&board)),
+                Err(reason) => {
+                    error = Some(reason.to_string());
+                    break;
+                }
+            }
+        }
+        (states, error, held(&board))
+    })
+}
+
+hold_test! {
+    /// A word with MOV's opcode and a first-operand field that is not zero is
+    /// not an instruction of this processor. A count down around one is no
+    /// proven loop, also where the processors stand in it before any of them
+    /// has executed the word: they run it and meet what the word does.
+    fn a_count_down_around_a_word_that_is_no_instruction_is_not_held() {
+        let mut words = vec![
+            0xe300_07d0, // movw r0, #2000
+            0xea00_0000, // b past the first word of the loop
+            0xe3a1_2001, // MOV r2, #1 with r1 as a first operand
+        ];
+        words.extend([0xe1a0_3004; 12]); // mov r3, r4
+        words.extend([
+            0xe250_0001, // subs r0, r0, #1
+            0xaaff_fff0, // bge to the word
+            WFI,
+            0xeaff_fffd,
+        ]);
+        let programs_ = [(IRQS_MASKED, words.clone()), (IRQS_MASKED, words)];
+        let programs = programs(&programs_);
+        let [run, held] = dynarmic_states(&|| board("dynarmic", &programs, &[]), 4096, 64);
+        assert_eq!(held.2, 0, "a loop with the word was held");
+        assert_eq!((&held.0, &held.1), (&run.0, &run.1));
     }
 }
