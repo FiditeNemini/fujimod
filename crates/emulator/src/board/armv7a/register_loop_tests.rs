@@ -365,7 +365,7 @@ fn second_sees_upper_half(
     elsewhere: &[u32],
     line: &[(u64, Drive)],
 ) -> Board {
-    let first = counting_around(2000, 0, &PLAIN);
+    let first = counting_around(2600, 0, &PLAIN);
     let programs = [
         Program {
             cpsr: IRQS_MASKED,
@@ -420,7 +420,7 @@ hold_test! {
         let proves = counting_around(2600, 0, &PLAIN);
         let does_not = counting_around(2600, 0, &SUMMING);
         // ADD r10, r10, r0 in the place of the second processor's ADD r10, r2, r0.
-        let line = [(9001, Drive::Store(0x6000 + 4 * 2, 0xe08a_a000))];
+        let line = [(5001, Drive::Store(0x6000 + 4 * 2, 0xe08a_a000))];
         let accounted = compare(
             &ENGINES,
             &|engine| second_sees_upper_half(engine, &proves, &does_not, &line),
@@ -429,5 +429,111 @@ hold_test! {
             None,
         );
         assert_held(&accounted, 6000);
+    }
+}
+
+hold_test! {
+    /// A device switches a memory decoder, and a held processor's addresses
+    /// show other RAM with other instructions. No byte of the loop it was
+    /// held in is written. It executes the new instructions from its next
+    /// turn on.
+    fn a_held_loop_follows_a_memory_decoder() {
+        let first = counting_around(4000, 0, &PLAIN);
+        let programs = [
+            Program { cpsr: IRQS_MASKED, r1: 0, words: &first },
+            Program { cpsr: IRQS_MASKED, r1: 0, words: &[] },
+        ];
+        let window = |physical: u64| {
+            serde_json::json!({
+                "processors":[{"core":1,"address":0x8000,"physical":physical,"size":0x1000,"permissions":7}],
+                "dma":[]
+            })
+        };
+        let layout = Layout {
+            ram: 0xa000,
+            mappings: serde_json::json!([
+                {"core":0,"address":0,"physical":0,"size":0x4000,"permissions":7},
+                {"core":1,"address":0,"physical":0,"size":0x4000,"permissions":7},
+                {"core":1,"address":0x8000,"physical":0x8000,"size":0x1000,"permissions":7}
+            ]),
+            decoders: serde_json::json!([{"initial":0,"choices":[window(0x8000), window(0x9000)]}]),
+            starts: vec![0x1000, 0x8000],
+            images: vec![
+                (0x8000, counting_around(4000, 0, &PLAIN)),
+                (0x9000, counting_around(4000, 0, &SUMMING)),
+            ],
+        };
+        let line = [(6001, Drive::Select(0, 1))];
+        let accounted = compare(
+            &ENGINES,
+            &|engine| board_in(engine, &programs, &line, &layout),
+            2 * 4100 * 4,
+            997,
+            None,
+        );
+        assert_held(&accounted, 2000);
+    }
+}
+
+/// Turn on address translation through the first-level table at 0x8000, then
+/// count down from `rounds` around `body` and wait for good.
+fn translated(rounds: u32, body: &[u32]) -> Vec<u32> {
+    let mut words = vec![
+        0xe308_0000,                                         // movw r0, #0x8000
+        0xee02_0f10,                                         // mcr p15, 0, r0, c2, c0, 0: the table
+        0xe3a0_0001,                                         // mov r0, #1
+        0xee03_0f10, // mcr p15, 0, r0, c3, c0, 0: its domain is checked
+        0xee11_0f10, // mrc p15, 0, r0, c1, c0, 0
+        0xe380_0001, // orr r0, r0, #1
+        0xee01_0f10, // mcr p15, 0, r0, c1, c0, 0: translate
+        0xe300_0000 | (rounds >> 12) << 16 | rounds & 0xfff, // movw r0, #rounds
+    ];
+    words.extend(body);
+    words.extend([WFI, 0xeaff_fffd]);
+    words
+}
+
+hold_test! {
+    /// A device writes a translation table entry, and a held processor's
+    /// page shows other RAM with other instructions. No byte of the loop it
+    /// was held in is written. It executes the new instructions from its
+    /// next turn on. What a table write does without a TLB invalidation is
+    /// each engine's own, so this compares the engine that holds with itself.
+    fn a_held_loop_follows_its_translation_tables() {
+        let programs_ = [
+            (IRQS_MASKED, translated(4000, &PLAIN)),
+            (IRQS_MASKED, translated(4000, &PLAIN)),
+        ];
+        let programs = programs(&programs_);
+        // One first-level entry to a second-level table of small pages, each
+        // at its own address, all access allowed.
+        let mut second = vec![0u32; 256];
+        for page in 0..16 {
+            second[page] = (page as u32) << 12 | 0x32;
+        }
+        let layout = Layout {
+            ram: 0x10000,
+            mappings: serde_json::json!([
+                {"core":0,"address":0,"physical":0,"size":0x10000,"permissions":7},
+                {"core":1,"address":0,"physical":0,"size":0x10000,"permissions":7}
+            ]),
+            decoders: serde_json::json!([]),
+            starts: vec![0x1000, 0x2000],
+            images: vec![
+                (0x8000, vec![0xc001]),
+                (0xc000, second),
+                (0x5000, translated(4000, &SUMMING)),
+            ],
+        };
+        // The second processor's page is now the RAM at 0x5000.
+        let line = [(6001, Drive::Store(0xc000 + 4 * 2, 0x5032))];
+        let accounted = compare(
+            &["dynarmic"],
+            &|engine| board_in(engine, &programs, &line, &layout),
+            2 * 4100 * 4,
+            997,
+            None,
+        );
+        assert_held(&accounted, 2000);
     }
 }

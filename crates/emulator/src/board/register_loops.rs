@@ -17,15 +17,17 @@
 //! - they all run again, each from the exact state the loop reaches at its
 //!   entry count, before a turn that would pass the end of its processor's
 //!   loop, when an interrupt a processor does not mask is asserted, when a
-//!   device or the host writes memory, when the set of runnable processors
-//!   changes, and when the run ends.
+//!   processor would no longer fetch the instructions of its proof, when
+//!   the set of runnable processors changes, and when the run ends.
 //!
 //! The proof reads only the loop's instruction bytes and the processor's
 //! registers. The bytes are those the processor fetches: read through its
 //! own translation and its own view of memory, with the permission a fetch
-//! needs. Where they lie in the board's RAM is not known from that, so any
-//! device or host write to memory ends the hold. No firmware address,
-//! function identity or software structure takes part.
+//! needs. Before each turn is accounted they are fetched again and must be
+//! the proof's. Whatever a device did meanwhile to the bytes, to a
+//! translation table or to the memory a processor is shown, a turn is
+//! accounted only for the loop its processor would execute. No firmware
+//! address, function identity or software structure takes part.
 use super::*;
 use fujimod_emulator_cpu::{
     Access, Model, arm, armv7a,
@@ -49,6 +51,9 @@ const WORTH: u64 = 1024;
 /// Most turns to wait after a refused hold before the next proof.
 const BACKOFF: u32 = 256;
 
+/// Most bytes of a loop.
+const SPAN: usize = 64;
+
 /// A held processor.
 struct Held {
     proof: RegisterLoop,
@@ -61,6 +66,19 @@ struct Held {
     entered: u64,
     /// Entries from there until it stands at the loop's branch, not taken.
     left: u64,
+    /// The loop's instruction bytes as the processor fetched them.
+    code: [u8; SPAN],
+    size: usize,
+}
+
+impl Held {
+    /// Whether the processor still fetches the proof's instructions.
+    fn fetches(&self, cpu: &dyn Cpu) -> bool {
+        let mut code = [0; SPAN];
+        cpu.read_virtual(self.start, Access::Fetch, &mut code[..self.size])
+            .is_ok()
+            && code == self.code
+    }
 }
 
 /// Held register loops. Every run ends with no processor held, so none of
@@ -95,12 +113,6 @@ impl RegisterLoops {
     }
     pub(super) fn counters(&self, core: usize) -> &BTreeMap<&'static str, u64> {
         &self.counters[core]
-    }
-    /// The memory whose writes end the hold: all of it. A held loop's
-    /// instructions are known by its processor's addresses, not by where the
-    /// board keeps them.
-    pub(super) fn watched(&self) -> Option<(u64, u64)> {
-        self.holding.then_some((0, u64::MAX))
     }
     fn count(&mut self, core: usize, name: &'static str, n: u64) {
         *self.counters[core].entry(name).or_default() += n;
@@ -159,7 +171,7 @@ fn prove(cpu: &dyn Cpu, memory: &memory::Memory, entered: u64) -> Option<Held> {
             continue;
         }
         let size = (branch + 4 - start) as usize;
-        let mut code = [0; 64];
+        let mut code = [0; SPAN];
         if size > code.len()
             || cpu
                 .read_virtual(start, Access::Fetch, &mut code[..size])
@@ -186,6 +198,8 @@ fn prove(cpu: &dyn Cpu, memory: &memory::Memory, entered: u64) -> Option<Held> {
             index,
             entered,
             left,
+            code,
+            size,
         });
     }
     None
@@ -238,7 +252,6 @@ impl State {
                 run.finish(fujimod_perf::EngineEndReason::QuantumOrInstructionBudget);
             }
         }
-        self.spin_ranges_changed();
         Ok(())
     }
     /// Serve a held processor's turn of `budget` entries: account them
@@ -263,10 +276,13 @@ impl State {
                 None => !runnable,
             }
         });
-        let within = loops.held[core]
-            .as_ref()
-            .is_some_and(|held| self.instructions[core] - held.entered + budget <= held.left);
-        if !stands || !within || self.error.is_some() || self.memory.spin_watch_written() {
+        // The turn stays within the proven loop, and the processor would
+        // fetch that loop now.
+        let within = loops.held[core].as_ref().is_some_and(|held| {
+            self.instructions[core] - held.entered + budget <= held.left
+                && held.fetches(&*cpus[core])
+        });
+        if !stands || !within || self.error.is_some() {
             self.register_loop_release(cpus)?;
             return Ok(false);
         }
@@ -357,7 +373,6 @@ impl Board {
         }
         s.register_loops.holding = true;
         s.register_loops.backoff = 0;
-        s.spin_ranges_changed();
         Ok(())
     }
 }
