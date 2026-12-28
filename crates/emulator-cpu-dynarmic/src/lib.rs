@@ -3962,6 +3962,15 @@ impl Core {
         out_result: *mut u32,
     ) -> bool {
         let shared = unsafe { &*user_data.cast::<CoreShared>() };
+        // Owned blocks check the budget even when the condition fails.
+        // Leave the result initialized to the original destination.
+        if word >> 28 < 14
+            && !arm::condition_passes(word >> 28, unsafe {
+                ffi::dynarmic_get_cpsr(shared.inst.get())
+            })
+        {
+            return true;
+        }
         if shared.thumb_only || shared.has_observed_backings.get() {
             return false;
         }
@@ -4443,6 +4452,9 @@ impl Cpu for Core {
 
     fn set_armv7a_owner_exclusives(&self, on: bool) -> Result<(), String> {
         if on || self.model == Model::CortexA7 {
+            if self.model == Model::CortexA7 {
+                unsafe { ffi::dynarmic_set_owner_exclusives(self.inst, on) };
+            }
             self.board_owns_instructions.set(on);
             Ok(())
         } else {
@@ -7847,6 +7859,137 @@ mod tests {
         (cpu, monitors, owner, peer)
     }
 
+    #[derive(Debug, PartialEq, Eq)]
+    struct ExclusiveTurn {
+        fault: Option<Fault>,
+        entries: u64,
+        regs: [u64; 16],
+        cpsr: u64,
+        data: [u8; 8],
+        reservation: Option<exclusive::Reservation>,
+    }
+
+    fn exclusive_turns(cpu: &dyn Cpu, word: u32, reservation: Option<usize>) -> [ExclusiveTurn; 2] {
+        let monitors = exclusive::Shared::default();
+        let owner = monitors.lock().unwrap().register(64).unwrap();
+        cpu.set_execution_policy(ExecutionPolicy::Exact).unwrap();
+        cpu.set_armv7a_owner_exclusives(true).unwrap();
+        cpu.set_armv7a_exclusive_context(monitors.clone(), owner);
+        cpu.map_zeroed(0, 0x8000, 7).unwrap();
+        cpu.write_memory(0x7ff8, &0xe288_8001u32.to_le_bytes())
+            .unwrap(); // add r8,r8,#1
+        cpu.write_memory(0x7ffc, &word.to_le_bytes()).unwrap();
+        cpu.write_memory(0x2000, &0x1234_5678_0000_0011u64.to_le_bytes())
+            .unwrap();
+        let set = |r, value: u32| cpu.write_register(r, &value.to_le_bytes()).unwrap();
+        set(arm::CPSR, 0xd3); // Z clear
+        set(arm::CORE[2], 0x2000);
+        set(arm::CORE[4], 99);
+        set(arm::CORE[6], 42);
+        set(arm::CORE[7], 43);
+        // Stores and CLREX start with a reservation. Loads must create one.
+        if let Some(size) = reservation {
+            monitors.lock().unwrap().load(owner, 0x2000, size);
+        }
+        let mut begin = 0x7ff8;
+        [2, 1].map(|budget| {
+            cpu.set_loop_window(true).unwrap();
+            let result = cpu.run(Run {
+                begin,
+                until: None,
+                watchdog_us: 0,
+                instructions: Some(budget),
+            });
+            let mut entries = cpu.instruction_progress().unwrap();
+            let mut status = [0; 2];
+            cpu.read_scalars(&[arm::CPSR, Register::Pc], &mut status)
+                .unwrap();
+            let [cpsr, pc] = status;
+            // Either engine can leave an uncharged exclusive to the board.
+            // A failed condition only advances the PC and count.
+            let fault = match result {
+                Ok(Exit::BeforeInstruction(op)) => {
+                    assert_eq!((op, entries), (word, 1));
+                    assert_eq!(pc, 0x7ffc);
+                    if op == armv7a::CLREX || arm::condition_passes(op >> 28, cpsr as u32) {
+                        assert!(matches!(
+                            armv7a::execute_exclusive(cpu, op, cpsr as u32, owner, &monitors)
+                                .unwrap(),
+                            armv7a::ExclusiveExecution::Completed
+                        ));
+                    }
+                    set(Register::Pc, pc as u32 + 4);
+                    entries += 1;
+                    None
+                }
+                Ok(Exit::Stopped) => None,
+                Err(ExecutionError::Memory { fault, .. }) => Some(fault),
+                other => panic!("unexpected exit {other:?}"),
+            };
+            let mut regs = [0; 16];
+            cpu.read_scalars(&arm::CORE, &mut regs).unwrap();
+            begin = regs[15];
+            let mut data = [0; 8];
+            cpu.read_memory(0x2000, &mut data).unwrap();
+            ExclusiveTurn {
+                fault,
+                entries,
+                regs,
+                cpsr,
+                data,
+                reservation: monitors.lock().unwrap().reservation(owner),
+            }
+        })
+    }
+
+    fn compare_exclusive_turns(word: u32, reservation: Option<usize>) {
+        use fujimod_emulator_cpu_unicorn::{Library, aprofile};
+        let raw = Library::linked()
+            .unwrap()
+            .open(Model::CortexA7, 1 << 20)
+            .unwrap();
+        let unicorn = aprofile::Core::new(raw, Default::default()).unwrap();
+        let expected = exclusive_turns(&unicorn, word, reservation);
+        assert_eq!((expected[0].fault, expected[0].entries), (None, 2));
+        assert_eq!(
+            (expected[1].fault, expected[1].entries),
+            (Some(Fault::FetchUnmapped), 0)
+        );
+        let cpu = Core::new(Model::CortexA7).unwrap();
+        let actual = exclusive_turns(&cpu, word, reservation);
+        assert_eq!(actual, expected, "{word:#010x}");
+    }
+
+    #[test]
+    fn last_exclusive_native_ldrex() {
+        compare_exclusive_turns(0xe192_6f9f, None); // ldrex r6,[r2]
+    }
+
+    #[test]
+    fn last_exclusive_native_strex() {
+        compare_exclusive_turns(0xe182_4f96, Some(4)); // strex r4,r6,[r2]
+    }
+
+    #[test]
+    fn last_exclusive_stepped_ldrexd() {
+        compare_exclusive_turns(0xe1b2_6f9f, None); // ldrexd r6,r7,[r2]
+    }
+
+    #[test]
+    fn last_exclusive_stepped_strexd() {
+        compare_exclusive_turns(0xe1a2_4f96, Some(8)); // strexd r4,r6,r7,[r2]
+    }
+
+    #[test]
+    fn last_exclusive_failed_condition() {
+        compare_exclusive_turns(0x0182_4f96, Some(4)); // strexeq r4,r6,[r2]
+    }
+
+    #[test]
+    fn last_exclusive_clrex() {
+        compare_exclusive_turns(armv7a::CLREX, Some(4));
+    }
+
     #[test]
     fn native_batches_clear_a_reservation_live_before_the_run() {
         let (cpu, monitors, _, peer) = owned_exclusive_core(&[
@@ -7947,12 +8090,29 @@ mod tests {
                 window: None,
             })
         }
-        for (mapped, post_indexed) in [(true, false), (false, false), (true, true), (false, true)] {
-            let cpu = Core::new(Model::CortexA7).unwrap();
-            cpu.map_zeroed(0x1000, 4096, 7).unwrap();
+        for (mapped, post_indexed, exclusive) in [
+            (true, false, false),
+            (false, false, false),
+            (true, true, false),
+            (false, true, false),
+            (true, false, true),
+        ] {
+            // A non-final exclusive synchronizes the native tick counter.
+            // The following loads still count from the start of the run.
+            let cpu = if exclusive {
+                owned_exclusive_core(&[]).0
+            } else {
+                let cpu = Core::new(Model::CortexA7).unwrap();
+                cpu.map_zeroed(0x1000, 4096, 7).unwrap();
+                cpu
+            };
             let instructions = [
                 0xe3a0_0005u32,
-                0xe280_0007,
+                if exclusive {
+                    armv7a::CLREX
+                } else {
+                    0xe280_0007
+                },
                 if post_indexed {
                     0xe491_0004
                 } else {

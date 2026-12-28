@@ -695,3 +695,47 @@ fn an_irq_unmasked_by_the_last_word_of_memory_waits_behind_the_fetch_that_fails(
         }
     }
 }
+
+/// Core 0 spends its slice on a branch and an exclusive at the end of RAM.
+/// Core 1 must get its full turn before core 0 tries to fetch at 0x4000.
+#[test]
+fn a_peer_runs_before_the_fetch_fault_after_a_last_exclusive() {
+    let programs = [
+        Program {
+            cpsr: IRQS_MASKED,
+            r1: 0,
+            words: &[0xea00_0bfd], // b 0x3ffc
+        },
+        Program {
+            cpsr: IRQS_MASKED,
+            r1: 0,
+            words: &[COUNT, COUNT, WFI],
+        },
+    ];
+    let run = |engine| {
+        // LDREX and LDREXD from [r2].
+        [0xe192_6f9fu32, 0xe1b2_6f9f].map(|word| {
+            let mut board = board(engine, &programs, &[]);
+            board.write_physical(0x3ffc, &word.to_le_bytes()).unwrap();
+            let error = board.run_for_instructions(5, 2).unwrap_err();
+            assert!(
+                error.starts_with("CPU0:") && error.to_lowercase().contains("fetch"),
+                "{engine}: {error}"
+            );
+            (
+                register(&board, 0, Register::Pc),
+                register(&board, 1, arm::CORE[3]),
+                board.instruction_counts(),
+                board.now(),
+            )
+        })
+    };
+    let mut results = engines().into_iter().map(|engine| (engine, run(engine)));
+    let (_, reference) = results.next().unwrap();
+    for state in &reference {
+        assert_eq!(*state, (0x4000, 2, vec![2, 2], 2));
+    }
+    for (engine, state) in results {
+        assert_eq!(state, reference, "{engine} against unicorn");
+    }
+}

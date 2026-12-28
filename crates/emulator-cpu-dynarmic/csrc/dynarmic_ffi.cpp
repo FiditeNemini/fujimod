@@ -360,8 +360,10 @@ public:
         }
         if (ticks_remaining > remaining_ticks)
             return MemoryRead32(address);
+        // An owned exclusive may already have settled part of this run.
+        const auto elapsed = executed_ticks + (remaining_ticks - ticks_remaining);
         [[maybe_unused]] CallbackMxcsr mxcsr;
-        return callbacks.timed_read32(callbacks.user_data, address, remaining_ticks - ticks_remaining);
+        return callbacks.timed_read32(callbacks.user_data, address, elapsed);
     }
 
     void MemoryWrite32(VAddr address, std::uint32_t value) override {
@@ -499,6 +501,7 @@ struct DynarmicInstance {
     uint32_t translation_context = 0;
     uint32_t exclusive_result = 0;
     bool exclusive_replay = false;
+    bool owner_exclusives = false;
 
     ~DynarmicInstance() {
         jit.reset();
@@ -733,6 +736,7 @@ extern "C" void fujimod_dynarmic_exclusive(std::uint64_t ctx, std::uint64_t word
 // Outside the 24-bit guest SVC immediate range.
 constexpr uint32_t exit_before_instruction = 0x01000000;
 constexpr uint32_t exit_recheck_irq = 0x01000001;
+constexpr uint32_t check_exclusive_budget = 0x01000002;
 constexpr uint32_t max_thumb_block_instructions = 24;
 // A block's slow paths follow it. An AArch64 host branches to them with a 32 KiB
 // range, which a run of 512 memory accesses exceeds.
@@ -982,6 +986,13 @@ bool UserCallbacksImpl::PreCodeReadHook(bool thumb, VAddr pc, IREmitter& ir) {
     }
     if (kind == 12) {
         const auto next = ir.current_location.AdvancePC(4);
+        // CallSupervisor settles the ticks preceding this one-word block.
+        // Even a failed condition spends an entry, so let the exclusive
+        // callback test the predicate after the budget check.
+        const bool check_budget = instance->owner_exclusives && instance->conf.check_cycle_budget;
+        if (check_budget) {
+            ir.CallSupervisor(ir.Imm32(check_exclusive_budget));
+        }
         if (*word == 0xf57ff01fu) {
             ir.BranchWritePC(ir.Imm32(next.PC()));
             ir.CallHostFunction(&fujimod_dynarmic_exclusive,
@@ -994,7 +1005,7 @@ bool UserCallbacksImpl::PreCodeReadHook(bool thumb, VAddr pc, IREmitter& ir) {
             return false;
         }
         const auto cond = static_cast<Dynarmic::IR::Cond>(*word >> 28);
-        if (cond != Dynarmic::IR::Cond::AL) {
+        if (!check_budget && cond != Dynarmic::IR::Cond::AL) {
             ir.block.SetCondition(cond);
             ir.block.SetConditionFailedLocation(next);
             ir.block.ConditionFailedCycleCount() = 1;
@@ -1159,6 +1170,15 @@ void UserCallbacksImpl::InterpreterFallback(VAddr, size_t) {
 }
 
 void UserCallbacksImpl::CallSVC(std::uint32_t immediate) {
+    if (immediate == check_exclusive_budget) {
+        // CheckHalt runs after the exclusive, before linking the next block.
+        // A refused access still overrides this stop and replays the entry.
+        if (remaining_ticks == 1) {
+            instance->exit_reason = DYNARMIC_EXIT_REASON_STOPPED;
+            instance->jit->HaltExecution(Dynarmic::HaltReason::UserDefined2);
+        }
+        return;
+    }
     instance->exit_reason = immediate == exit_before_instruction
         ? DYNARMIC_EXIT_REASON_REPLAY
         : immediate == exit_recheck_irq ? DYNARMIC_EXIT_REASON_INTERRUPT_RECHECK : DYNARMIC_EXIT_REASON_SVC;
@@ -1295,6 +1315,13 @@ DynarmicInstance* dynarmic_create(const DynarmicCallbacks* callbacks, bool thumb
     inst->conf = conf;
     inst->jit = std::make_unique<Jit>(inst->conf);
     return inst.release();
+}
+
+void dynarmic_set_owner_exclusives(DynarmicInstance* inst, bool enabled) {
+    if (inst->owner_exclusives != enabled) {
+        inst->owner_exclusives = enabled;
+        inst->jit->ClearCache();
+    }
 }
 
 void dynarmic_set_check_cycle_budget(DynarmicInstance* inst, bool enabled) {
