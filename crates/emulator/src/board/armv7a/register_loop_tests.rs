@@ -354,3 +354,80 @@ hold_test! {
         assert_eq!((&held.0, &held.1), (&run.0, &run.1));
     }
 }
+
+/// Two processors whose second sees the upper half of the RAM at the
+/// addresses where the first sees the lower half. The second executes
+/// `executed`; `elsewhere` lies where its addresses would be in the lower
+/// half, which it never executes.
+fn second_sees_upper_half(
+    engine: &str,
+    executed: &[u32],
+    elsewhere: &[u32],
+    line: &[(u64, Drive)],
+) -> Board {
+    let first = counting_around(2000, 0, &PLAIN);
+    let programs = [
+        Program {
+            cpsr: IRQS_MASKED,
+            r1: 0,
+            words: &first,
+        },
+        Program {
+            cpsr: IRQS_MASKED,
+            r1: 0,
+            words: elsewhere,
+        },
+    ];
+    let layout = Layout {
+        ram: 0x8000,
+        mappings: serde_json::json!([
+            {"core":0,"address":0,"physical":0,"size":0x4000,"permissions":7},
+            {"core":1,"address":0,"physical":0x4000,"size":0x4000,"permissions":7}
+        ]),
+        decoders: serde_json::json!([]),
+        starts: vec![0x1000, 0x2000],
+        images: vec![(0x6000, executed.to_vec())],
+    };
+    board_in(engine, &programs, line, &layout)
+}
+
+hold_test! {
+    /// The proof is of the instructions a processor executes: those its own
+    /// view of memory gives it, not the RAM that lies at the same address.
+    /// A loop that does not prove is run although a loop that would prove
+    /// lies at its address in another part of the RAM.
+    fn a_loop_is_proven_from_the_memory_its_processor_executes() {
+        let proves = counting_around(2600, 0, &PLAIN);
+        let does_not = counting_around(2600, 0, &SUMMING);
+        let accounted = compare(
+            &ENGINES,
+            &|engine| second_sees_upper_half(engine, &does_not, &proves, &[]),
+            2 * 2700 * 4,
+            997,
+            None,
+        );
+        assert_held(&accounted, 0);
+        assert_eq!(accounted.iter().map(|(_, entries)| entries).sum::<u64>(), 0);
+    }
+}
+
+hold_test! {
+    /// And a loop that proves is held where its processor executes it,
+    /// whatever lies at its address elsewhere. A write to the instructions it
+    /// executes takes effect at its tick: the loop they make no longer
+    /// proves, and it runs.
+    fn a_held_loop_follows_writes_to_the_memory_its_processor_executes() {
+        let proves = counting_around(2600, 0, &PLAIN);
+        let does_not = counting_around(2600, 0, &SUMMING);
+        // ADD r10, r10, r0 in the place of the second processor's ADD r10, r2, r0.
+        let line = [(9001, Drive::Store(0x6000 + 4 * 2, 0xe08a_a000))];
+        let accounted = compare(
+            &ENGINES,
+            &|engine| second_sees_upper_half(engine, &proves, &does_not, &line),
+            2 * 2700 * 4,
+            997,
+            None,
+        );
+        assert_held(&accounted, 6000);
+    }
+}

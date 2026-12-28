@@ -323,8 +323,8 @@ fn walk_register(
 }
 
 impl State {
-    /// Watch what every held processor reads: a spin's code and data, and a
-    /// held register loop's code.
+    /// Watch what every held processor reads: a spin's code and data, and
+    /// all memory while register loops are held.
     pub(super) fn spin_ranges_changed(&self) {
         let ranges = self
             .spins
@@ -332,7 +332,7 @@ impl State {
             .iter()
             .flatten()
             .flat_map(|held| held.reads.iter().copied())
-            .chain(self.register_loops.code())
+            .chain(self.register_loops.watched())
             .collect();
         *self.memory.spin_watch.ranges.borrow_mut() = ranges;
     }

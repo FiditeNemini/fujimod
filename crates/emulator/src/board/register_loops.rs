@@ -17,12 +17,15 @@
 //! - they all run again, each from the exact state the loop reaches at its
 //!   entry count, before a turn that would pass the end of its processor's
 //!   loop, when an interrupt a processor does not mask is asserted, when a
-//!   device or the host writes a loop's code, when the set of runnable
-//!   processors changes, and when the run ends.
+//!   device or the host writes memory, when the set of runnable processors
+//!   changes, and when the run ends.
 //!
 //! The proof reads only the loop's instruction bytes and the processor's
-//! registers. No firmware address, function identity or software structure
-//! takes part.
+//! registers. The bytes are those the processor fetches: read through its
+//! own translation and its own view of memory, with the permission a fetch
+//! needs. Where they lie in the board's RAM is not known from that, so any
+//! device or host write to memory ends the hold. No firmware address,
+//! function identity or software structure takes part.
 use super::*;
 use fujimod_emulator_cpu::{
     Access, Model, arm, armv7a,
@@ -58,8 +61,6 @@ struct Held {
     entered: u64,
     /// Entries from there until it stands at the loop's branch, not taken.
     left: u64,
-    /// Physical range of the loop's code.
-    code: (u64, u64),
 }
 
 /// Held register loops. Every run ends with no processor held, so none of
@@ -95,9 +96,11 @@ impl RegisterLoops {
     pub(super) fn counters(&self, core: usize) -> &BTreeMap<&'static str, u64> {
         &self.counters[core]
     }
-    /// Physical ranges of the code of every held loop.
-    pub(super) fn code(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
-        self.held.iter().flatten().map(|held| held.code)
+    /// The memory whose writes end the hold: all of it. A held loop's
+    /// instructions are known by its processor's addresses, not by where the
+    /// board keeps them.
+    pub(super) fn watched(&self) -> Option<(u64, u64)> {
+        self.holding.then_some((0, u64::MAX))
     }
     fn count(&mut self, core: usize, name: &'static str, n: u64) {
         *self.counters[core].entry(name).or_default() += n;
@@ -131,13 +134,12 @@ fn prove(cpu: &dyn Cpu, memory: &memory::Memory, entered: u64) -> Option<Held> {
         registers: std::array::from_fn(|n| values[n] as u32),
         cpsr,
     };
-    // The loop lies within the page of the PC: one translation covers it.
+    // The loop lies within the page of the PC. Its words are those the
+    // processor fetches there.
     let page = pc & !0xfff;
     let words = AHEAD.min(((page + 0x1000 - pc) / 4) as usize);
-    let physical = cpu.translate(pc, Access::Fetch).ok()?;
     let mut ahead = [0; 4 * AHEAD];
-    memory
-        .read_backing(physical, &mut ahead[..4 * words])
+    cpu.read_virtual(pc, Access::Fetch, &mut ahead[..4 * words])
         .ok()?;
     let (ahead, _) = ahead[..4 * words].as_chunks::<4>();
     // Set/way cache maintenance has no effect on a privileged processor of a
@@ -157,9 +159,12 @@ fn prove(cpu: &dyn Cpu, memory: &memory::Memory, entered: u64) -> Option<Held> {
             continue;
         }
         let size = (branch + 4 - start) as usize;
-        let begin = physical - (pc - start);
         let mut code = [0; 64];
-        if memory.read_backing(begin, &mut code[..size]).is_err() {
+        if size > code.len()
+            || cpu
+                .read_virtual(start, Access::Fetch, &mut code[..size])
+                .is_err()
+        {
             continue;
         }
         let Some(proof) = RegisterLoop::decode(start, &code[..size], |word| {
@@ -181,7 +186,6 @@ fn prove(cpu: &dyn Cpu, memory: &memory::Memory, entered: u64) -> Option<Held> {
             index,
             entered,
             left,
-            code: (begin, begin + size as u64),
         });
     }
     None
