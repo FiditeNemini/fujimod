@@ -73,6 +73,9 @@ impl Device for Line {
     fn save(&self) -> Value {
         json!(self.0.len())
     }
+    fn checkpoint(&self) -> Result<fujimod_emulator_devices::checkpoint::Checkpoint, String> {
+        fujimod_emulator_devices::checkpoint::Checkpoint::encode("line", &self.0.len())
+    }
 }
 
 pub(super) struct Program<'a> {

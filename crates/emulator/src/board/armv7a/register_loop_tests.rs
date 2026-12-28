@@ -570,3 +570,35 @@ hold_test! {
         assert_held(&accounted, 1000);
     }
 }
+
+hold_test! {
+    /// A portable keyframe taken wherever a call ends, in the middle of a held
+    /// processor's turn too, is the one taken there without holds.
+    fn a_keyframe_does_not_tell_whether_processors_were_held() {
+        let programs_ = [
+            (IRQS_MASKED, counting_around(900, 0, &PLAIN)),
+            (IRQS_MASKED, counting_around(700, 3, &PLAIN)),
+        ];
+        let programs = programs(&programs_);
+        let frames = [false, true].map(|holds| {
+            let mut board = board("dynarmic", &programs, &[]);
+            board.set_register_loop_holds(holds);
+            let frames: Vec<_> = (1..=120)
+                .map(|call| {
+                    // Calls of 61 and 3 instructions end inside turns of 8.
+                    board
+                        .run_for_instructions(if call % 2 == 0 { 61 } else { 3 }, QUANTUM)
+                        .unwrap();
+                    let frame = board.checkpoint(None).unwrap();
+                    frame.export().unwrap()
+                })
+                .collect();
+            (frames, held(&board))
+        });
+        assert!(frames[1].1 >= 2000, "held only {} entries", frames[1].1);
+        for (at, (held, run)) in frames[1].0.iter().zip(&frames[0].0).enumerate() {
+            assert_eq!(held.diff(run), None, "after call {at}");
+            assert!(held.to_bytes().unwrap() == run.to_bytes().unwrap(), "after call {at}");
+        }
+    }
+}

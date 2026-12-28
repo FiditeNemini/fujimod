@@ -291,6 +291,10 @@ impl State {
         self.instructions[core] = self.instructions[core]
             .checked_add(budget)
             .ok_or("instruction counter overflow")?;
+        // What the processor's run of this turn leaves in the board's saved
+        // state: its progress, and that it ran last.
+        self.accounted[core] = budget;
+        self.code_run = RunCode::Running(core);
         self.register_loops
             .count(core, "loop_register_held_instructions", budget);
         Ok(true)
