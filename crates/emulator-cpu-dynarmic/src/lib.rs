@@ -4350,6 +4350,40 @@ impl Drop for ResetRunLimit<'_> {
     }
 }
 
+impl Core {
+    fn program_counter(&self) -> u32 {
+        unsafe { ffi::dynarmic_get_reg(self.inst, 15) }
+    }
+
+    /// Fetch the instruction at the PC as Unicorn does before a block entry,
+    /// where it takes an interrupt and finds a budget spent: both halves of a
+    /// 32-bit Thumb instruction. `kept` allows a page read earlier in the
+    /// run, under the translation context that still holds.
+    fn fetch_block_entry(&self, kept: bool) -> Result<(), ExecutionError> {
+        let pc = self.program_counter();
+        let fetch = |address: u32| {
+            let fetched = if kept {
+                self.shared.fetch_with_cached_page(address)
+            } else {
+                self.shared.fetch(address)
+            };
+            fetched.map_err(|message| ExecutionError::Memory {
+                fault: Fault::FetchUnmapped,
+                message,
+            })
+        };
+        let thumb = unsafe { ffi::dynarmic_get_cpsr(self.inst) } & 0x20 != 0;
+        if let Ok(word) = fetch(pc & !3)?
+            && thumb
+            && pc & 2 != 0
+            && athumb::wide((word >> 16) as u16)
+        {
+            fetch(pc.wrapping_add(2))?;
+        }
+        Ok(())
+    }
+}
+
 impl Cpu for Core {
     fn identity(&self) -> Identity {
         self.identity
@@ -5187,11 +5221,24 @@ impl Cpu for Core {
                 break ffi::DynarmicExitReason::Stopped;
             }
             if remaining() == 0 {
+                // Unicorn finds its budget spent at the entry of the next
+                // block, which it has fetched by then: a run whose last
+                // instruction leaves executable memory ends on that fetch.
+                // Left to the next run, the owner would map a page that
+                // offers execution a turn of the peers later. A fetch the
+                // translation tables refuse stays with the next run.
+                let entry = self.model == Model::CortexA7
+                    && request.until != Some(u64::from(self.program_counter()));
+                if entry {
+                    // The last instruction may have changed the translation
+                    // context the kept pages were read under.
+                    self.fetch_block_entry(allow_batch && !check_context)?;
+                }
                 // A Cortex-A7 takes an IRQ that the run's last instruction
                 // left pending and unmasked before the run ends, as Unicorn
-                // does at the block entry that finds its budget spent. Left
-                // to the next run, the entry would wait for the peers' turns
-                // or a device deadline, either of which may withdraw the
+                // does at that block entry, behind the fetch. Left to the
+                // next run, the entry would wait for the peers' turns or a
+                // device deadline, either of which may withdraw the
                 // interrupt, and the program would go another way.
                 if self.model == Model::CortexA7
                     && self.shared.irq.get()
@@ -5204,39 +5251,22 @@ impl Cpu for Core {
                     self.shared.notify_exception(arm::Exception::Irq);
                     return Ok(Exit::Stopped);
                 }
-                // Unicorn finds its budget spent at the entry of the next
-                // block, which it has fetched by then: a run whose last
-                // instruction leaves executable memory ends on that fetch.
-                // Left to the next run, the owner would map a page that
-                // offers execution a turn of the peers later. A fetch the
-                // translation tables refuse stays with the next run.
-                let pc = unsafe { ffi::dynarmic_get_reg(self.inst, 15) };
-                if self.model == Model::CortexA7 && request.until != Some(u64::from(pc)) {
-                    let fetch = |address: u32| {
-                        let fetched = if allow_batch {
-                            self.shared.fetch_with_cached_page(address)
-                        } else {
-                            self.shared.fetch(address)
-                        };
-                        fetched.map_err(|message| ExecutionError::Memory {
-                            fault: Fault::FetchUnmapped,
-                            message,
-                        })
-                    };
-                    let thumb = unsafe { ffi::dynarmic_get_cpsr(self.inst) } & 0x20 != 0;
-                    if let Ok(word) = fetch(pc & !3)?
-                        && thumb
-                        && pc & 2 != 0
-                        && athumb::wide((word >> 16) as u16)
-                    {
-                        fetch(pc.wrapping_add(2))?;
-                    }
-                }
                 break ffi::DynarmicExitReason::Timeout;
             }
             self.shared
                 .flush_changed_code(std::mem::take(&mut check_context));
-            if std::mem::take(&mut check_irq) && self.shared.irq.get() && armv7a::enter_irq(self)? {
+            let asserted = std::mem::take(&mut check_irq) && self.shared.irq.get();
+            // Unicorn takes an interrupt at a block entry, so only once the
+            // instruction it interrupts is fetched: where that fetch finds no
+            // memory, the run ends on it with the interrupt still pending.
+            if asserted
+                && self.model == Model::CortexA7
+                && unsafe { ffi::dynarmic_get_cpsr(self.inst) } & 0x80 == 0
+                && request.until != Some(u64::from(self.program_counter()))
+            {
+                self.fetch_block_entry(allow_batch)?;
+            }
+            if asserted && armv7a::enter_irq(self)? {
                 self.end_reservation_at_exception()?;
                 let mut entries = self.exception_entries.get();
                 entries.irq += 1;

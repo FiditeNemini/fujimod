@@ -648,3 +648,50 @@ fn an_irq_a_device_withdraws_at_the_deadline_that_ends_the_run_is_handled_the_sa
         assert_same_result(unmask_at_a_device_deadline(false, unmask));
     }
 }
+
+/// The instruction that unmasks a pending interrupt is the last word of the
+/// memory and the last instruction of its run. Unicorn fetches the block that
+/// follows before its entry hook can take the interrupt, so the run ends on
+/// that fetch with the interrupt still pending, and stays there.
+#[test]
+fn an_irq_unmasked_by_the_last_word_of_memory_waits_behind_the_fetch_that_fails() {
+    const LAST: u64 = 0x3ffc;
+    for unmask in UNMASK {
+        let program = Program {
+            cpsr: IRQS_MASKED,
+            r1: SGI_TO_SELF,
+            // b 0x3ffc
+            words: &[SEND_SGI, COUNT, 0xea00_0bfb],
+        };
+        let shown: Vec<_> = engines()
+            .into_iter()
+            .map(|engine| {
+                let mut board = board(engine, std::slice::from_ref(&program), &[]);
+                board.write_physical(LAST, &unmask.to_le_bytes()).unwrap();
+                let runs: Vec<_> = [4, 1, 1]
+                    .into_iter()
+                    .map(|step| {
+                        let failed = board.run_for_instructions(step, QUANTUM).is_err();
+                        (failed, seen(&board))
+                    })
+                    .collect();
+                (engine, runs)
+            })
+            .collect();
+        let (first, reference) = &shown[0];
+        let (failed, cores) = &reference[0];
+        assert_eq!(
+            (
+                *failed,
+                cores[0].pc,
+                cores[0].irq_entries,
+                cores[0].instructions
+            ),
+            (true, 0x4000, 0, 4),
+            "{first}"
+        );
+        for (engine, other) in &shown[1..] {
+            assert_eq!(reference, other, "{first} against {engine}");
+        }
+    }
+}

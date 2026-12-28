@@ -440,6 +440,67 @@ fn leaving() {
 }
 
 #[test]
+fn a_run_that_ends_on_enabling_the_mmu_fetches_through_the_new_tables() {
+    in_child("enabling_translation");
+}
+
+/// The last instruction of a run turns the MMU on, and the tables send the
+/// address of the next instruction outside the memory. The run ends on that
+/// fetch, made through the new tables and not through a page the engine kept
+/// from before.
+#[test]
+#[ignore = "run in a child process by a_run_that_ends_on_enabling_the_mmu_fetches_through_the_new_tables"]
+fn enabling_translation() {
+    // One section entry at 0x4000: the first megabyte onto the second.
+    let mut code = arm_code(&[
+        0xe3a0_1901, // mov r1, #0x4000
+        0xee02_1f10, // mcr p15, 0, r1, c2, c0, 0 (TTBR0)
+        0xe3a0_2003, // mov r2, #3
+        0xee03_2f10, // mcr p15, 0, r2, c3, c0, 0 (DACR: domain 0 unchecked)
+        0xee11_0f10, // mrc p15, 0, r0, c1, c0, 0
+        0xe380_0001, // orr r0, r0, #1
+        NOP,
+        NOP,
+        0xee01_0f10, // mcr p15, 0, r0, c1, c0, 0 (SCTLR)
+    ]);
+    code.resize(0x3000, 0);
+    code.extend(0x0010_0c02u32.to_le_bytes());
+    for mode in [Mode::Step, Mode::Window] {
+        for count in [9, 10] {
+            let what = format!("{count} instructions, {mode:?}");
+            announce(&what);
+            // The MMU stays on in an engine that has run this.
+            let mut engines = [Engine::unicorn(), Engine::dynarmic()];
+            let [unicorn, dynarmic] = on_both(&mut engines, &code, ARM, count, mode);
+            assert_eq!(
+                (
+                    unicorn.result.as_str(),
+                    unicorn.entries,
+                    unicorn.registers[15]
+                ),
+                ("fetch-unmapped", 9, CODE + 36),
+                "{what}"
+            );
+            assert_eq!(
+                (
+                    dynarmic.result.as_str(),
+                    dynarmic.entries,
+                    dynarmic.registers[15],
+                    dynarmic.cpsr
+                ),
+                (
+                    unicorn.result.as_str(),
+                    unicorn.entries,
+                    unicorn.registers[15],
+                    unicorn.cpsr
+                ),
+                "{what}"
+            );
+        }
+    }
+}
+
+#[test]
 fn each_class_of_thumb_instruction_runs_as_on_unicorn() {
     in_child("thumb_classes");
 }
