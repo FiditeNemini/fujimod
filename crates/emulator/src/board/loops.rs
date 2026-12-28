@@ -63,11 +63,12 @@ impl MProfileLoops {
 
 impl Board {
     pub fn set_loop_mode(&self, mode: LoopMode) -> Result<(), String> {
-        for cpu in self
-            .cpus
-            .iter()
-            .filter(|cpu| cpu.model() == fujimod_emulator_cpu::Model::CortexR5F)
-        {
+        for cpu in self.cpus.iter().filter(|cpu| {
+            matches!(
+                cpu.model(),
+                fujimod_emulator_cpu::Model::CortexR5F | fujimod_emulator_cpu::Model::CortexA7
+            )
+        }) {
             cpu.set_loop_mode(mode)?;
         }
         let mut state = self
