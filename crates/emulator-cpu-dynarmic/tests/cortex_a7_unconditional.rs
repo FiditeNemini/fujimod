@@ -53,6 +53,18 @@ fn put(cpu: &dyn Cpu, register: Register, value: u32) {
     cpu.write_register(register, &value.to_le_bytes()).unwrap();
 }
 
+/// How a run of several instructions is asked for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Mode {
+    /// The exact policy outside a stable window: every instruction is stepped.
+    Step,
+    /// The exact policy inside a window its owner calls stable: the engine
+    /// may run translated blocks, and still stops on its budget.
+    Window,
+    /// The interactive policy: a translated block may run past the budget.
+    Interactive,
+}
+
 unsafe fn entered(_: u64, _: u32, data: *mut c_void) {
     unsafe { *data.cast::<u64>() += 1 }
 }
@@ -98,16 +110,17 @@ impl Engine {
         }
     }
 
-    /// Run `count` instructions of `code` from `cpsr`, stepping each alone or
-    /// batching where the engine can.
-    fn run(&mut self, code: &[u8], cpsr: u32, count: usize, batch: bool) -> Outcome {
+    /// Run `count` instructions of `code` from `cpsr`.
+    fn run(&mut self, code: &[u8], cpsr: u32, count: usize, mode: Mode) -> Outcome {
         let cpu = &*self.cpu;
-        cpu.set_execution_policy(if batch {
+        cpu.set_execution_policy(if mode == Mode::Interactive {
             ExecutionPolicy::Interactive
         } else {
             ExecutionPolicy::Exact
         })
         .unwrap();
+        // The window ends with the run it is set for.
+        cpu.set_loop_window(mode == Mode::Window).unwrap();
         let mut memory = self.memory.clone();
         memory[CODE as usize..][..code.len()].copy_from_slice(code);
         cpu.write_memory(0, &memory).unwrap();
@@ -168,6 +181,26 @@ fn assert_same(what: &str, left: &Outcome, right: &Outcome) {
     );
 }
 
+/// One run on Unicorn and on Dynarmic, in that order. The exact policy stops
+/// both on the budget. The interactive policy lets Dynarmic pass it up to the
+/// end of a translated block, and promises what an exact run of the length it
+/// reached gives: Unicorn runs that length.
+fn on_both(
+    engines: &mut [Engine; 2],
+    code: &[u8],
+    cpsr: u32,
+    count: usize,
+    mode: Mode,
+) -> [Outcome; 2] {
+    let [unicorn, dynarmic] = engines;
+    let dynarmic = dynarmic.run(code, cpsr, count, mode);
+    let reached = match mode {
+        Mode::Interactive => count.max(dynarmic.entries as usize),
+        Mode::Step | Mode::Window => count,
+    };
+    [unicorn.run(code, cpsr, reached, Mode::Step), dynarmic]
+}
+
 /// Run an ignored test of this file in a child process.
 fn in_child(test: &str) {
     let output = Command::new(std::env::current_exe().unwrap())
@@ -189,6 +222,8 @@ fn in_child(test: &str) {
 }
 
 const NOP: u32 = 0xe320_f000;
+/// B to the next word.
+const NEXT: u32 = 0xeaff_ffff;
 const THUMB_NOP: u16 = 0xbf00;
 
 fn arm_code(words: &[u32]) -> Vec<u8> {
@@ -218,23 +253,32 @@ fn sample() -> impl Iterator<Item = u32> {
     })
 }
 
-/// `word` alone, first in a run, and between other instructions.
+/// `word` alone, first in a run, and between other instructions. The branch
+/// closes the block a translation builds around a word it accepts, which the
+/// run of eight has the budget to execute whole. A BLX is left out of that
+/// run: it leads into the memory's filler, read as Thumb instructions, which
+/// are not the subject here and soon store to an unmapped address off a word
+/// boundary, an error the engines name differently.
 fn compare_arm(engines: &mut [Engine; 2], what: &str, word: u32) -> Outcome {
     announce(&format!("{what} ({word:#010x})"));
     let alone = arm_code(&[word, NOP, NOP, NOP, NOP, NOP]);
-    let inside = arm_code(&[NOP, NOP, word, NOP, NOP, NOP, NOP, NOP]);
+    let inside = arm_code(&[NOP, NOP, word, NOP, NOP, NEXT, NOP, NOP, NOP]);
     let mut step = None;
-    for (code, count, batch) in [
-        (&alone, 1, false),
-        (&alone, 4, true),
-        (&inside, 5, false),
-        (&inside, 5, true),
+    for (code, count, mode) in [
+        (&alone, 1, Mode::Step),
+        (&alone, 4, Mode::Window),
+        (&alone, 4, Mode::Interactive),
+        (&inside, 5, Mode::Step),
+        (&inside, 5, Mode::Window),
+        (&inside, 8, Mode::Window),
+        (&inside, 5, Mode::Interactive),
     ] {
-        let [unicorn, dynarmic] = engines
-            .each_mut()
-            .map(|engine| engine.run(code, ARM, count, batch));
+        if count == 8 && word >> 25 == 0x7d {
+            continue;
+        }
+        let [unicorn, dynarmic] = on_both(engines, code, ARM, count, mode);
         assert_same(
-            &format!("{what} ({word:#010x}), {count} instructions, batch {batch}"),
+            &format!("{what} ({word:#010x}), {count} instructions, {mode:?}"),
             &unicorn,
             &dynarmic,
         );
@@ -310,16 +354,14 @@ fn vfp_unallocated() {
         0xeee8_1a10, // vmsr fpexc, r1
     ]);
     for engine in &mut engines {
-        assert_eq!(engine.run(&enable, ARM, 5, false).result, "Stopped");
+        assert_eq!(engine.run(&enable, ARM, 5, Mode::Step).result, "Stopped");
     }
     for word in [0xee41_db13, 0xee67_5a10, 0xeef1_3bd6, 0xfe41_db13] {
         for (cpsr, code) in [(ARM, arm_code(&[word, NOP])), (THUMB, thumb_code(word))] {
-            for batch in [false, true] {
-                let what = format!("{word:#010x}, cpsr {cpsr:#x}, batch {batch}");
+            for mode in [Mode::Step, Mode::Window, Mode::Interactive] {
+                let what = format!("{word:#010x}, cpsr {cpsr:#x}, {mode:?}");
                 announce(&what);
-                let [unicorn, dynarmic] = engines
-                    .each_mut()
-                    .map(|engine| engine.run(&code, cpsr, 2, batch));
+                let [unicorn, dynarmic] = on_both(&mut engines, &code, cpsr, 2, mode);
                 assert_same(&what, &unicorn, &dynarmic);
                 assert_eq!(dynarmic.result, "invalid-instruction", "{what}");
                 assert_eq!(
@@ -372,12 +414,21 @@ fn thumb_classes() {
         ("UDF.W", 0xf7f0_a000, true),
     ] {
         for (itstate, executes) in [(IT_1111, true), (IT_ALWAYS, true), (IT_EQ, false)] {
-            for (count, batch) in [(1, false), (4, false), (4, true)] {
-                let what = format!("{what}, ITSTATE {itstate:#x}, {count}, batch {batch}");
+            for (count, mode) in [
+                (1, Mode::Step),
+                (4, Mode::Step),
+                (4, Mode::Window),
+                (4, Mode::Interactive),
+            ] {
+                let what = format!("{what}, ITSTATE {itstate:#x}, {count}, {mode:?}");
                 announce(&what);
-                let [unicorn, dynarmic] = engines
-                    .each_mut()
-                    .map(|engine| engine.run(&thumb_code(word), THUMB | itstate, count, batch));
+                let [unicorn, dynarmic] = on_both(
+                    &mut engines,
+                    &thumb_code(word),
+                    THUMB | itstate,
+                    count,
+                    mode,
+                );
                 assert_same(&what, &unicorn, &dynarmic);
                 let refused = refused && executes;
                 assert_eq!(dynarmic.result == "invalid-instruction", refused, "{what}");
@@ -407,13 +458,12 @@ fn thumb_sample() {
             .take(1024),
     );
     for word in words {
-        for batch in [false, true] {
+        for (count, mode) in [(1, Mode::Step), (4, Mode::Window), (4, Mode::Interactive)] {
             for (engine, name) in engines.iter_mut().zip(["Unicorn", "Dynarmic"]) {
-                let what = format!("{word:#x} on {name}, batch {batch}");
+                let what = format!("{word:#x} on {name}, {count}, {mode:?}");
                 announce(&what);
-                let count = if batch { 4 } else { 1 };
                 let [unconditional, always] = [IT_1111, IT_ALWAYS].map(|itstate| {
-                    let mut outcome = engine.run(&thumb_code(word), THUMB | itstate, count, batch);
+                    let mut outcome = engine.run(&thumb_code(word), THUMB | itstate, count, mode);
                     // A refused instruction leaves its own ITSTATE behind.
                     if outcome.cpsr & 0xfc00 == itstate {
                         outcome.cpsr &= !0xfc00;
