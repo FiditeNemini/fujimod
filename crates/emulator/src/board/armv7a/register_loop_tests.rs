@@ -66,6 +66,22 @@ const CALLS: [u64; 3] = [u64::MAX, 211, 61];
 
 type Seen = (Value, Vec<u64>, [u8; 8]);
 
+/// Hold proven loops, or run every instruction: without holds the engines'
+/// own loop acceleration is off too, so that what held loops are compared
+/// with shares no proof with them.
+fn set_holds(board: &Board, holds: bool) {
+    board.set_register_loop_holds(holds);
+    if !holds {
+        for core in 0..board.instruction_counts().len() {
+            board
+                .cpu(core)
+                .unwrap()
+                .set_loop_mode(fujimod_emulator_cpu::loops::LoopMode::Disabled)
+                .unwrap();
+        }
+    }
+}
+
 /// Entries the board accounted for held loops.
 fn held(board: &Board) -> u64 {
     let statistics = board.loop_statistics().unwrap();
@@ -103,7 +119,7 @@ fn compare(
                 .chain(at.is_none().then_some(None))
             {
                 let mut board = build(engine);
-                board.set_register_loop_holds(holds);
+                set_holds(&board, holds);
                 let mut states = vec![];
                 let run = match call {
                     Some(call) => {
@@ -313,7 +329,7 @@ fn dynarmic_states(
 ) -> [(Vec<Seen>, Option<String>, u64); 2] {
     [false, true].map(|holds| {
         let mut board = build();
-        board.set_register_loop_holds(holds);
+        set_holds(&board, holds);
         let mut states = vec![];
         let mut error = None;
         for _ in (0..end).step_by(every as usize) {
@@ -582,7 +598,7 @@ hold_test! {
         let programs = programs(&programs_);
         let frames = [false, true].map(|holds| {
             let mut board = board("dynarmic", &programs, &[]);
-            board.set_register_loop_holds(holds);
+            set_holds(&board, holds);
             let frames: Vec<_> = (1..=120)
                 .map(|call| {
                     // Calls of 61 and 3 instructions end inside turns of 8.
@@ -626,6 +642,38 @@ hold_test! {
         for mode in [LoopMode::Disabled, LoopMode::Measure] {
             assert_eq!(entries(&[mode]), (0, state.clone()), "{mode:?}");
             assert_eq!(entries(&[mode, LoopMode::Accelerate]), (accelerated, state.clone()));
+        }
+    }
+}
+
+hold_test! {
+    /// With turns of 64 instructions, as boards run, held loops pass through
+    /// the states of running them on both engines.
+    fn held_loops_pass_through_the_same_states_in_turns_of_64() {
+        let programs_: Vec<_> = [300, 420, 260]
+            .into_iter()
+            .map(|rounds| (IRQS_MASKED, counting(rounds)))
+            .collect();
+        let programs = programs(&programs_);
+        let mut reference: Option<Vec<Seen>> = None;
+        for engine in ENGINES {
+            for holds in [false, true] {
+                let mut board = board(engine, &programs, &[]);
+                set_holds(&board, holds);
+                let states: Vec<_> = (0..23)
+                    .map(|_| {
+                        board.run_for_instructions(997, 64).unwrap();
+                        everything(&board)
+                    })
+                    .collect();
+                if engine == "dynarmic" && holds {
+                    assert!(held(&board) >= 8000, "held only {}", held(&board));
+                }
+                match &reference {
+                    None => reference = Some(states),
+                    Some(expected) => assert!(&states == expected, "{engine}, holds {holds}"),
+                }
+            }
         }
     }
 }
