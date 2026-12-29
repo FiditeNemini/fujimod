@@ -20,6 +20,7 @@ typedef enum DynarmicExitReason {
     DYNARMIC_EXIT_REASON_ERROR = 9,
     DYNARMIC_EXIT_REASON_REPLAY = 10,
     DYNARMIC_EXIT_REASON_INTERRUPT_RECHECK = 11,
+    DYNARMIC_EXIT_REASON_UNPREDICTABLE = 12,
 } DynarmicExitReason;
 
 typedef enum ThumbBatchInstruction {

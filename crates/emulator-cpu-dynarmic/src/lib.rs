@@ -3439,7 +3439,7 @@ impl Core {
         unsafe { ffi::dynarmic_get_cpsr(self.inst) }
     }
 
-    fn finish_run(status: ffi::DynarmicExitReason) -> Result<Exit, ExecutionError> {
+    fn finish_run(&self, status: ffi::DynarmicExitReason) -> Result<Exit, ExecutionError> {
         match status {
             ffi::DynarmicExitReason::Timeout | ffi::DynarmicExitReason::Stopped => {
                 Ok(Exit::Stopped)
@@ -3454,6 +3454,25 @@ impl Core {
             ffi::DynarmicExitReason::Svc => Err(ExecutionError::Backend(
                 "Dynarmic cannot enter supervisor exceptions".into(),
             )),
+            ffi::DynarmicExitReason::Unpredictable => {
+                let pc = self.reg(15);
+                let instruction = if self.cpsr() & 0x20 != 0 {
+                    let first = self.thumb_halfword(pc)?;
+                    if athumb::wide(first) {
+                        let second = self.thumb_halfword(pc.wrapping_add(2))?;
+                        format!("Thumb instruction 0x{first:04x}{second:04x}")
+                    } else {
+                        format!("Thumb instruction {first:#06x}")
+                    }
+                } else {
+                    let mut bytes = [0; 4];
+                    self.read_virtual(pc.into(), Access::Fetch, &mut bytes)?;
+                    format!("ARM instruction {:#010x}", u32::from_le_bytes(bytes))
+                };
+                Err(ExecutionError::Backend(format!(
+                    "unpredictable {instruction} at {pc:#010x}"
+                )))
+            }
             ffi::DynarmicExitReason::Undefined => Err(ExecutionError::InvalidInstruction(
                 "undefined instruction".into(),
             )),
@@ -5797,9 +5816,11 @@ impl Cpu for Core {
                 return Err(error);
             }
             self.last_progress.set(self.last_progress.get() + executed);
-            if status == ffi::DynarmicExitReason::Undefined {
-                // The JIT raises it with the next PC and ITSTATE. It was
-                // entered, and is refused before both, as Unicorn reports it.
+            if matches!(
+                status,
+                ffi::DynarmicExitReason::Undefined | ffi::DynarmicExitReason::Unpredictable
+            ) {
+                // Refuse the instruction with its original PC and ITSTATE.
                 unsafe {
                     ffi::dynarmic_set_reg(self.inst, 15, pc);
                     ffi::dynarmic_set_cpsr(self.inst, cpsr);
@@ -5813,7 +5834,7 @@ impl Cpu for Core {
             }
         };
 
-        Self::finish_run(status)
+        self.finish_run(status)
     }
 
     fn run_mprofile_batch(
@@ -6109,6 +6130,59 @@ impl Cpu for Core {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unpredictable_instruction_stops_at_the_word() {
+        let cpu = Core::new(Model::CortexA7).unwrap();
+        cpu.map_zeroed(0x1000, 0x1000, 7).unwrap();
+        // CLZ r0, pc is unpredictable because the source is the PC.
+        cpu.write_memory(0x1000, &0xe16f_0f1fu32.to_le_bytes())
+            .unwrap();
+        for count in [1, 4] {
+            cpu.set_loop_window(count > 1).unwrap();
+            let error = cpu
+                .run(Run {
+                    begin: 0x1000,
+                    until: None,
+                    watchdog_us: 0,
+                    instructions: Some(count),
+                })
+                .unwrap_err();
+            assert!(matches!(error, ExecutionError::Backend(_)));
+            assert_eq!(
+                error.to_string(),
+                "unpredictable ARM instruction 0xe16f0f1f at 0x00001000"
+            );
+            assert_eq!(cpu.reg(15), 0x1000);
+            assert_eq!(cpu.instruction_progress(), Some(1));
+        }
+    }
+
+    #[test]
+    fn unpredictable_instruction_in_thumb_state() {
+        for model in [Model::CortexA7, Model::CortexR5F, Model::CortexM4] {
+            let cpu = Core::new(model).unwrap();
+            cpu.map_zeroed(0x1000, 0x2000, 7).unwrap();
+            if model != Model::CortexM4 {
+                cpu.set_cpsr(0x1f3).unwrap();
+            }
+            // The two source fields of CLZ disagree across the page boundary.
+            cpu.write_memory(0x1ffe, &[0xb1, 0xfa, 0x82, 0xf0]).unwrap();
+            let error = cpu
+                .run(Run {
+                    begin: 0x1fff,
+                    until: None,
+                    watchdog_us: 0,
+                    instructions: Some(2),
+                })
+                .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "unpredictable Thumb instruction 0xfab1f082 at 0x00001ffe"
+            );
+            assert_eq!(cpu.reg(15), 0x1ffe);
+        }
+    }
 
     #[test]
     fn thumb_push_tracks_every_word_in_a_batch_with_shared_ram() {

@@ -16,6 +16,7 @@ pub enum DynarmicExitReason {
     Error = 9,
     Replay = 10,
     InterruptRecheck = 11,
+    Unpredictable = 12,
 }
 
 #[repr(C)]

@@ -1200,6 +1200,12 @@ void UserCallbacksImpl::ExceptionRaised(VAddr pc, Exception exception) {
             instance->exit_reason = DYNARMIC_EXIT_REASON_SEV;
             instance->jit->HaltExecution();
             break;
+        case Exception::UnpredictableInstruction:
+            // Dynarmic wrote the next PC before reporting this instruction.
+            instance->jit->Regs()[15] = pc;
+            instance->exit_reason = DYNARMIC_EXIT_REASON_UNPREDICTABLE;
+            instance->jit->HaltExecution();
+            break;
         case Exception::UndefinedInstruction: {
             uint32_t op = 0;
             auto c = MemoryReadCode(pc);
