@@ -34,8 +34,10 @@ firmware addresses, task names or RTOS structures, and a regression test
 compares results with the fast-forward disabled.
 
 The board scheduler may apply the same proof, under the same conditions and
-with the same accounting, when every runnable processor stands in a proven
-loop, and then charges their turns without entering the CPU backend.
+with the same accounting, to any processor that stands in a proven loop, and
+then charges its turns without entering the CPU backend. The processor runs
+again from the exact state the loop has reached before it could observe a
+changed input.
 
 Recognizing particular code is not a proof. Guessing idle execution from
 nearby opcodes, repeated PCs, task names or scheduling structures is
